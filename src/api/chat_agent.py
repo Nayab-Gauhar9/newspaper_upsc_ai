@@ -1,7 +1,7 @@
 # src/api/routes/chat_agent.py
 import json
 import re
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 
 from fastapi import APIRouter, HTTPException, Depends, status
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from src.core.key_pool import groq_pool
 from src.database.session import get_db
 from src.database.models import (
+    User,
     ConstitutionalArticleModel,
     IssueDossierModel,
     IssueGraphEdgeModel,
@@ -32,6 +33,11 @@ MODEL_NAME = "openai/gpt-oss-120b"
 # Cache TTL for tool evaluations (2 hours)
 TOOL_CACHE_TTL = 7200
 
+# Subscription & daily quota constants
+PAID_TIERS = {"PRO_MONTHLY", "PRO_6_MONTHS", "PRO_ANNUAL"}
+FREE_CHAT_DAILY_LIMIT = 3
+_MEMORY_DAILY_COUNTERS: Dict[str, int] = {}
+
 OUT_OF_SCOPE_RESPONSE = (
     "OUT OF SCOPE • UPSC CSE GS-II ONLY\n\n"
     "I am the Polity Mentor Concierge, strictly restricted to UPSC Civil Services General Studies Paper-II "
@@ -39,6 +45,99 @@ OUT_OF_SCOPE_RESPONSE = (
     "Please ask a question related to Constitutional Articles, Supreme Court doctrines, Parliament, Federalism, "
     "Governance mechanisms, International Relations, or UPSC Prelims/Mains GS-II preparation."
 )
+
+
+# ------------------------------------------------------------------------------
+# 0. Subscription Entitlement & Daily Mentor Quota Helpers
+# ------------------------------------------------------------------------------
+def is_paid_pro_user(session: Session, identifier: Optional[str]) -> bool:
+    """Returns True only if the user has an active paid tier and non-expired period."""
+    if not identifier:
+        return False
+
+    clean_id = identifier.strip()
+    if not clean_id:
+        return False
+
+    user = (
+        session.execute(select(User).where(User.firebase_uid == clean_id))
+        .scalars()
+        .first()
+    )
+    if not user:
+        return False
+
+    now_utc = datetime.now(timezone.utc)
+    period_end = user.current_period_end
+    if period_end is not None and period_end.tzinfo is None:
+        period_end = period_end.replace(tzinfo=timezone.utc)
+
+    has_active_window = period_end is not None and period_end > now_utc
+    is_paid_tier = (user.subscription_tier or "").upper() in PAID_TIERS
+    is_active_status = (user.subscription_status or "").upper() == "ACTIVE"
+    return bool(is_paid_tier and is_active_status and has_active_window)
+
+
+def enforce_daily_chat_quota(
+    is_pro: bool,
+    identifier: Optional[str],
+    r_cache=None,
+) -> Dict[str, Optional[int]]:
+    """Enforces 3 questions/day (IST) for normal users; unlimited for paid Pro users."""
+    if is_pro:
+        return {
+            "used_today": None,
+            "remaining_today": None,
+            "daily_limit": None,
+        }
+
+    actor_key = (identifier or "anonymous").strip()
+    now_ist = datetime.now(IST)
+    day_str = now_ist.strftime("%Y-%m-%d")
+    redis_key = f"quota:mentor_chat:{day_str}:{actor_key}"
+
+    next_midnight_ist = (now_ist + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    ttl_seconds = max(60, int((next_midnight_ist - now_ist).total_seconds()))
+
+    current_count = 0
+    if r_cache is not None:
+        try:
+            new_val = r_cache.incr(redis_key)
+            if new_val == 1:
+                r_cache.expire(redis_key, ttl_seconds)
+            current_count = int(new_val)
+        except Exception:
+            mem_key = f"{day_str}:{actor_key}"
+            _MEMORY_DAILY_COUNTERS[mem_key] = _MEMORY_DAILY_COUNTERS.get(mem_key, 0) + 1
+            current_count = _MEMORY_DAILY_COUNTERS[mem_key]
+    else:
+        mem_key = f"{day_str}:{actor_key}"
+        _MEMORY_DAILY_COUNTERS[mem_key] = _MEMORY_DAILY_COUNTERS.get(mem_key, 0) + 1
+        current_count = _MEMORY_DAILY_COUNTERS[mem_key]
+
+    if current_count > FREE_CHAT_DAILY_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "DAILY_MENTOR_LIMIT_REACHED",
+                "message": (
+                    f"Normal users can ask up to {FREE_CHAT_DAILY_LIMIT} Mentor Chatbot questions per day. "
+                    "Upgrade to Polity Mentor Pro for unlimited questions."
+                ),
+                "used_today": FREE_CHAT_DAILY_LIMIT,
+                "remaining_today": 0,
+                "daily_limit": FREE_CHAT_DAILY_LIMIT,
+                "upgrade_required": True,
+            },
+        )
+
+    return {
+        "used_today": current_count,
+        "remaining_today": max(0, FREE_CHAT_DAILY_LIMIT - current_count),
+        "daily_limit": FREE_CHAT_DAILY_LIMIT,
+    }
 
 
 # ------------------------------------------------------------------------------
@@ -83,8 +182,8 @@ PLATFORM_MANIFEST: Dict[str, str] = {
         "or visiting the Constitutional Articles section."
     ),
     "subscriptions_and_pricing": (
-        "Polity Mentor is currently running its open beta. All smart notes, statutory analyses, "
-        "and daily prelims test drills are accessible to registered aspirants."
+        "Normal users can ask up to 3 Mentor Chatbot questions per day and view 1 item updated today, "
+        "while Polity Mentor Pro unlocks unlimited chatbot questions and full access to all updates."
     ),
     "contact_support": (
         "For technical issues, feedback, or editorial questions, reach our team directly at admin@politymentor.com."
@@ -105,6 +204,7 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    firebase_uid: Optional[str] = Field(None, description="Optional Firebase UID for subscription lookup")
     session_id: Optional[str] = Field(None, description="Optional session or user identifier")
     message: str = Field(..., description="User's query")
     history: List[ChatMessage] = Field(default_factory=list, description="Recent conversation turns (up to 6)")
@@ -114,6 +214,8 @@ class ChatResponse(BaseModel):
     status: str
     response: str
     tools_used: List[str] = Field(default_factory=list)
+    is_pro: Optional[bool] = None
+    quota: Optional[Dict[str, Optional[int]]] = None
 
 
 # ------------------------------------------------------------------------------
@@ -390,7 +492,6 @@ def fetch_issue_dossier(topic: str, session: Session, r_cache=None) -> Dict[str,
 
     primary = dossiers[0]
 
-    # Safely inspect IssueGraphEdgeModel columns so schema variations never raise AttributeError
     related = []
     try:
         src_col = getattr(IssueGraphEdgeModel, "source_slug", None) or getattr(IssueGraphEdgeModel, "from_slug", None)
@@ -581,7 +682,7 @@ def fetch_practice_drill_mcq(topic: str, session: Session, include_verbatim: boo
     search_term = f"%{topic.strip()}%"
     filter_clause = or_(
         DailyChallengeQuestionModel.question_text.ilike(search_term),
-        DailyChallengeQuestionModel.topic.ilike(search_term),
+        DailyChallengeQuestionModel.theme.ilike(search_term),
         DailyChallengeQuestionModel.explanation.ilike(search_term),
     )
 
@@ -614,7 +715,7 @@ def fetch_practice_drill_mcq(topic: str, session: Session, include_verbatim: boo
         "options": mcq.options,
         "correct_answer": mcq.correct_option,
         "explanation": mcq.explanation or "",
-        "trap_concept": getattr(mcq, "trap_concept", ""),
+        "trap_concept": mcq.traps_analyzed or "",
     }
 
 
@@ -919,6 +1020,14 @@ def handle_agent_chat(
             tools_used=[],
         )
 
+    uid_or_session = (request.firebase_uid or request.session_id or "").strip() or None
+    is_pro = is_paid_pro_user(db_session, uid_or_session)
+    quota_info = enforce_daily_chat_quota(
+        is_pro=is_pro,
+        identifier=uid_or_session,
+        r_cache=r_cache,
+    )
+
     cleaned_history: List[Dict[str, str]] = []
     valid_roles = {"user", "assistant", "system"}
     for msg in request.history[-6:]:
@@ -937,6 +1046,8 @@ def handle_agent_chat(
                 status="success",
                 response=clean_plain_text(OUT_OF_SCOPE_RESPONSE),
                 tools_used=["gs2_scope_gatekeeper"],
+                is_pro=is_pro,
+                quota=quota_info,
             )
 
         include_verbatim_mcq = wants_verbatim_mcq(request.message)
@@ -1053,7 +1164,6 @@ def handle_agent_chat(
 
             tool_results_summary.append(f"Data from {t_name}:\n{json.dumps(res, ensure_ascii=False)}")
 
-        # Guarantee fetch_relevant_pyq runs with CLEAN extracted_topic in Deep Explanation Mode
         if deep_explain_mode and "fetch_relevant_pyq" not in called_names:
             pyq_res = fetch_relevant_pyq(
                 topic=extracted_topic,
@@ -1169,8 +1279,12 @@ def handle_agent_chat(
             status="success",
             response=clean_text if clean_text else "Analysis completed.",
             tools_used=tools_used,
+            is_pro=is_pro,
+            quota=quota_info,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()

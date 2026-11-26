@@ -5,7 +5,6 @@ from dotenv import load_dotenv
 
 from src.storage.minio_client import NewspaperStorage
 from src.classifiers.editorial_classifier import KeyRotator
-from src.services.telegram_notifier import TelegramSmartNotesNotifier
 from src.classifiers.prompts import (
     PHD_UPSC_SYSTEM_PROMPT,
     TOPIC_EVOLUTION_USER_PROMPT,
@@ -24,7 +23,6 @@ class NewspaperSynthesisPipeline:
     def __init__(self):
         self.storage = NewspaperStorage()
         self.rotator = KeyRotator()
-        self.notifier = TelegramSmartNotesNotifier()
         self.model = "openai/gpt-oss-120b"
 
     def synthesize_intelligence(
@@ -76,7 +74,6 @@ class NewspaperSynthesisPipeline:
         self,
         limit: Optional[int] = None,
         delay_between_calls: float = 5.0,
-        broadcast_telegram: bool = True,
     ):
         objects = [
             k
@@ -147,46 +144,6 @@ class NewspaperSynthesisPipeline:
                 self.storage.put_json(notes_object_name, intel_dict)
                 synthesized += 1
                 print(f" -> [MINIO SUCCESS] Uploaded to: '{notes_object_name}'")
-
-                # 3. Optional Telegram Broadcast
-                if broadcast_telegram and self.notifier.is_configured():
-                    prelims_pts = [
-                        {
-                            "statement": s.statement,
-                            "is_correct": s.is_correct,
-                            "explanation": s.explanation,
-                        }
-                        for s in intel.prelims_event_facts.prelims_statements
-                    ]
-                    tg_payload = {
-                        "headline": intel.headline,
-                        "summary": intel.executive_synthesis,
-                        "why_it_matters": intel.theoretical_and_constitutional_context,
-                        "smart_notes": [
-                            f"⚖️ [Affirmative] {p.argument}"
-                            for p in intel.dialectical_matrix.thesis_affirmative_dimension[:2]
-                        ]
-                        + [
-                            f"🔍 [Critique] {p.argument}"
-                            for p in intel.dialectical_matrix.antithesis_critique_dimension[:2]
-                        ],
-                        "backward_linkages": intel.constitutional_anchors[:4],
-                        "mains_question": (
-                            intel.mains_model_framework.get("introduction_hook", "")
-                            + "\n"
-                            + intel.mains_model_framework.get("body_dimensions", "")
-                        ),
-                        "prelims_practice_points": prelims_pts,
-                    }
-                    self.notifier.broadcast_note_and_quiz(
-                        study_intelligence=tg_payload,
-                        chapter=chapter_name,
-                        topic=topic,
-                        source_label=pub,
-                        article_id=article_id,
-                        object_key=notes_object_name,
-                    )
-                    print(" -> [TELEGRAM SUCCESS] Capsule published!")
 
                 if synthesized < (limit or float("inf")):
                     time.sleep(delay_between_calls)

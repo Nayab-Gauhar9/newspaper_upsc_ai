@@ -320,4 +320,4 @@ class DailyPolityClassifier:
 
 if __name__ == "__main__":
     classifier = DailyPolityClassifier()
-    classifier.run_classifier(target_date="2026-11-12", limit=None, cooldown_seconds=3)
+    classifier.run_classifier(target_date="2026-11-18", limit=None, cooldown_seconds=3)
