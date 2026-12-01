@@ -13,6 +13,9 @@ PAID_TIERS = {"PRO_MONTHLY", "PRO_6_MONTHS", "PRO_ANNUAL"}
 FREE_CHAT_DAILY_LIMIT = 3
 FREE_TODAY_UPDATE_LIMIT = 1
 
+FREE_PYQ_CHAPTERS = {1, 2, 3, 4, 5}
+FREE_PYQ_ARTICLES = {21, 75, 243, 14}
+
 # Fallback counter if Redis is temporarily unreachable: key -> count
 _MEMORY_DAILY_COUNTERS: dict[str, int] = {}
 
@@ -81,6 +84,16 @@ def resolve_user_entitlement(
         daily_chat_limit=None if is_pro else FREE_CHAT_DAILY_LIMIT,
         today_update_limit=None if is_pro else FREE_TODAY_UPDATE_LIMIT,
     )
+
+
+def can_access_pyq_chapter(entitlement: UserEntitlement, chapter_number: int) -> bool:
+    """Allows chapters 1-5 on free tier, and all chapters for active Pro users."""
+    return entitlement.is_pro or (chapter_number in FREE_PYQ_CHAPTERS)
+
+
+def can_access_pyq_article(entitlement: UserEntitlement, article_number: int) -> bool:
+    """Allows articles 21, 75, 243, and 14 on free tier, and all articles for active Pro users."""
+    return entitlement.is_pro or (article_number in FREE_PYQ_ARTICLES)
 
 
 def enforce_daily_chat_quota(

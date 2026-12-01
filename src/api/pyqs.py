@@ -10,6 +10,13 @@ from src.database.session import get_db
 from src.database.models import PrelimsPYQModel
 from src.classifiers.taxonomy import LAXMIKANTH_8TH_EDITION
 from src.storage.redis_cache import get_redis_cache
+from src.services.entitlements import (
+    FREE_PYQ_ARTICLES,
+    FREE_PYQ_CHAPTERS,
+    can_access_pyq_article,
+    can_access_pyq_chapter,
+    resolve_user_entitlement,
+)
 
 router = APIRouter(prefix="/api/v1/pyqs", tags=["Prelims PYQs"])
 
@@ -42,6 +49,7 @@ class ChapterCatalogueItem(BaseModel):
     chapter_number: int
     chapter_name: str
     question_count: int
+    is_locked: bool = True
 
 
 class ArticleCatalogueItem(BaseModel):
@@ -50,6 +58,17 @@ class ArticleCatalogueItem(BaseModel):
     question_count: int
     frequency_ratio: float
     yield_tag: str
+    is_locked: bool = True
+
+
+def _apply_cache_headers(response: Response, firebase_uid: Optional[str], cache_status: str, ttl_max_age: int):
+    if firebase_uid:
+        response.headers["Cache-Control"] = "private, no-store"
+    else:
+        response.headers["Cache-Control"] = (
+            f"public, max-age={ttl_max_age}, s-maxage=2592000, stale-while-revalidate=86400"
+        )
+    response.headers["X-Cache"] = cache_status
 
 
 # ---------------------------------------------------------
@@ -59,115 +78,137 @@ class ArticleCatalogueItem(BaseModel):
 @router.get("/chapters", response_model=List[ChapterCatalogueItem])
 def get_chapters_catalogue(
     response: Response,
+    firebase_uid: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
     """
-    Returns all 92 Laxmikanth chapters with their available PYQ question counts.
-    Chapters with 0 questions are still listed so the UI shows full syllabus coverage.
+    Returns all 92 Laxmikanth chapters with their available PYQ question counts
+    and per-user lock status (Chapters 1-5 free; rest require active Pro).
     """
+    entitlement = resolve_user_entitlement(db, firebase_uid)
     cache_key = "pyqs:catalogue:chapters"
+    base_catalogue = None
+    cache_status = "MISS"
 
     if r_cache:
         try:
             cached = r_cache.get(cache_key)
             if cached:
-                response.headers["Cache-Control"] = "public, max-age=86400, s-maxage=2592000, stale-while-revalidate=86400"
-                response.headers["X-Cache"] = "HIT"
-                return json.loads(cached)
+                base_catalogue = json.loads(cached)
+                cache_status = "HIT"
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
 
-    counts_query = text("""
-        SELECT chapter_number, COUNT(*) AS total
-        FROM prelims_pyqs
-        GROUP BY chapter_number;
-    """)
-    counts_map = {row.chapter_number: row.total for row in db.execute(counts_query).all()}
+    if base_catalogue is None:
+        counts_query = text("""
+            SELECT chapter_number, COUNT(*) AS total
+            FROM prelims_pyqs
+            GROUP BY chapter_number;
+        """)
+        counts_map = {row.chapter_number: row.total for row in db.execute(counts_query).all()}
 
-    catalogue = []
-    for num, title in LAXMIKANTH_8TH_EDITION.items():
-        catalogue.append(
+        base_catalogue = [
             {
                 "chapter_number": num,
                 "chapter_name": title,
                 "question_count": counts_map.get(num, 0),
             }
-        )
+            for num, title in LAXMIKANTH_8TH_EDITION.items()
+        ]
 
-    if r_cache:
-        try:
-            r_cache.setex(cache_key, CACHE_TTL_PYQ_30_DAYS, json.dumps(catalogue))
-        except Exception as e:
-            print(f"[!] Redis write error for {cache_key}: {e}")
+        if r_cache:
+            try:
+                r_cache.setex(cache_key, CACHE_TTL_PYQ_30_DAYS, json.dumps(base_catalogue))
+            except Exception as e:
+                print(f"[!] Redis write error for {cache_key}: {e}")
 
-    response.headers["Cache-Control"] = "public, max-age=86400, s-maxage=2592000, stale-while-revalidate=86400"
-    response.headers["X-Cache"] = "MISS"
+    catalogue = [
+        {
+            **item,
+            "is_locked": not can_access_pyq_chapter(entitlement, item["chapter_number"]),
+        }
+        for item in base_catalogue
+    ]
+
+    _apply_cache_headers(response, firebase_uid, cache_status, 86400)
     return catalogue
 
 
 @router.get("/articles", response_model=List[ArticleCatalogueItem])
 def get_articles_catalogue(
     response: Response,
+    firebase_uid: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
+    entitlement = resolve_user_entitlement(db, firebase_uid)
     cache_key = "pyqs:catalogue:articles"
+    base_result = None
+    cache_status = "MISS"
 
     if r_cache:
         try:
             cached = r_cache.get(cache_key)
             if cached:
-                response.headers["Cache-Control"] = "public, max-age=86400, s-maxage=2592000, stale-while-revalidate=86400"
-                response.headers["X-Cache"] = "HIT"
-                return json.loads(cached)
+                base_result = json.loads(cached)
+                cache_status = "HIT"
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
 
-    query = text("""
-        SELECT unnest(mapped_articles) AS article_no, COUNT(*) AS count
-        FROM prelims_pyqs
-        GROUP BY article_no
-        ORDER BY count DESC, article_no ASC;
-    """)
-    rows = db.execute(query).all()
+    if base_result is None:
+        query = text("""
+            SELECT unnest(mapped_articles) AS article_no, COUNT(*) AS count
+            FROM prelims_pyqs
+            GROUP BY article_no
+            ORDER BY count DESC, article_no ASC;
+        """)
+        rows = db.execute(query).all()
 
-    if not rows:
-        return []
+        if not rows:
+            _apply_cache_headers(response, firebase_uid, cache_status, 86400)
+            return []
 
-    max_count = float(rows[0].count) if rows[0].count > 0 else 1.0
+        max_count = float(rows[0].count) if rows[0].count > 0 else 1.0
 
-    result = []
-    for row in rows:
-        count = row.count
+        base_result = []
+        for row in rows:
+            count = row.count
 
-        if count >= 15:
-            tag = "High Yield Core"
-        elif count >= 8:
-            tag = "Frequently Asked"
-        elif count >= 4:
-            tag = "Moderate Yield"
-        else:
-            tag = "Occasional Reference"
+            if count >= 15:
+                tag = "High Yield Core"
+            elif count >= 8:
+                tag = "Frequently Asked"
+            elif count >= 4:
+                tag = "Moderate Yield"
+            else:
+                tag = "Occasional Reference"
 
-        result.append(
-            {
-                "article_number": row.article_no,
-                "display_title": f"Article {row.article_no}",
-                "question_count": count,
-                "frequency_ratio": round(max(0.12, count / max_count), 2),
-                "yield_tag": tag,
-            }
-        )
+            base_result.append(
+                {
+                    "article_number": row.article_no,
+                    "display_title": f"Article {row.article_no}",
+                    "question_count": count,
+                    "frequency_ratio": round(max(0.12, count / max_count), 2),
+                    "yield_tag": tag,
+                }
+            )
 
-    if r_cache:
-        try:
-            r_cache.setex(cache_key, CACHE_TTL_PYQ_30_DAYS, json.dumps(result))
-        except Exception as e:
-            print(f"[!] Redis write error for {cache_key}: {e}")
+        if r_cache:
+            try:
+                r_cache.setex(cache_key, CACHE_TTL_PYQ_30_DAYS, json.dumps(base_result))
+            except Exception as e:
+                print(f"[!] Redis write error for {cache_key}: {e}")
 
-    response.headers["Cache-Control"] = "public, max-age=86400, s-maxage=2592000, stale-while-revalidate=86400"
-    response.headers["X-Cache"] = "MISS"
+    result = [
+        {
+            **item,
+            "is_locked": not can_access_pyq_article(entitlement, item["article_number"]),
+        }
+        for item in base_result
+    ]
+
+    _apply_cache_headers(response, firebase_uid, cache_status, 86400)
     return result
 
 
@@ -179,24 +220,38 @@ def get_articles_catalogue(
 def get_pyqs_by_chapter(
     chapter_number: int,
     response: Response,
+    firebase_uid: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
     """
     Fetch all PYQs under a specific Laxmikanth Chapter (1-92).
+    Chapters 1-5 are available on free tier; all chapters require active Pro.
     Sorted chronologically from newest to oldest.
     """
     if chapter_number not in LAXMIKANTH_8TH_EDITION:
         raise HTTPException(status_code=404, detail="Invalid chapter number.")
 
+    entitlement = resolve_user_entitlement(db, firebase_uid)
+    if not can_access_pyq_chapter(entitlement, chapter_number):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "PRO_SUBSCRIPTION_REQUIRED",
+                "message": "Chapters 1–5 are free. Upgrade to Polity Mentor Pro to unlock all chapters.",
+                "free_chapters": sorted(FREE_PYQ_CHAPTERS),
+                "upgrade_required": True,
+            },
+        )
+
     cache_key = f"pyqs:by-chapter:{chapter_number}"
+    cache_status = "MISS"
 
     if r_cache:
         try:
             cached = r_cache.get(cache_key)
             if cached:
-                response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=604800, stale-while-revalidate=86400"
-                response.headers["X-Cache"] = "HIT"
+                _apply_cache_headers(response, firebase_uid, "HIT", 3600)
                 return json.loads(cached)
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
@@ -216,8 +271,7 @@ def get_pyqs_by_chapter(
         except Exception as e:
             print(f"[!] Redis write error for {cache_key}: {e}")
 
-    response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=604800, stale-while-revalidate=86400"
-    response.headers["X-Cache"] = "MISS"
+    _apply_cache_headers(response, firebase_uid, cache_status, 3600)
     return payload
 
 
@@ -225,24 +279,38 @@ def get_pyqs_by_chapter(
 def get_pyqs_by_article(
     article_number: int,
     response: Response,
+    firebase_uid: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
     """
     Fetch all PYQs testing a specific Constitutional Article (1-395).
+    Articles 21, 75, 243, and 14 are available on free tier; all articles require active Pro.
     Leverages PostgreSQL GIN index and Redis for caching.
     """
     if not (1 <= article_number <= 395):
         raise HTTPException(status_code=400, detail="Article number must be between 1 and 395.")
 
+    entitlement = resolve_user_entitlement(db, firebase_uid)
+    if not can_access_pyq_article(entitlement, article_number):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "PRO_SUBSCRIPTION_REQUIRED",
+                "message": "Articles 21, 75, 243, and 14 are free. Upgrade to Polity Mentor Pro to unlock all articles.",
+                "free_articles": sorted(FREE_PYQ_ARTICLES),
+                "upgrade_required": True,
+            },
+        )
+
     cache_key = f"pyqs:by-article:{article_number}"
+    cache_status = "MISS"
 
     if r_cache:
         try:
             cached = r_cache.get(cache_key)
             if cached:
-                response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=604800, stale-while-revalidate=86400"
-                response.headers["X-Cache"] = "HIT"
+                _apply_cache_headers(response, firebase_uid, "HIT", 3600)
                 return json.loads(cached)
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
@@ -261,8 +329,7 @@ def get_pyqs_by_article(
         except Exception as e:
             print(f"[!] Redis write error for {cache_key}: {e}")
 
-    response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=604800, stale-while-revalidate=86400"
-    response.headers["X-Cache"] = "MISS"
+    _apply_cache_headers(response, firebase_uid, cache_status, 3600)
     return payload
 
 
