@@ -4,9 +4,10 @@ import re
 import time
 import sys
 import itertools
-from typing import Optional, List
+from typing import Optional, List, Dict
+import httpx
 from dotenv import load_dotenv
-from groq import Groq, RateLimitError
+from openai import OpenAI
 from pydantic import BaseModel, Field, model_validator
 
 from src.storage.minio_client import NewspaperStorage
@@ -14,43 +15,97 @@ from src.classifiers.taxonomy import LAXMIKANTH_8TH_EDITION, is_valid_chapter, g
 
 load_dotenv()
 
-# Build chapter list formatted for the prompt
 TAXONOMY_STRING = "\n".join([f"{num}: {title}" for num, title in LAXMIKANTH_8TH_EDITION.items()])
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+
+def strip_json_fences(raw_content: str) -> str:
+    cleaned = (raw_content or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _parse_keys(raw_value: str) -> List[str]:
+    if not raw_value:
+        return []
+    return [
+        k.strip().strip("'").strip('"')
+        for k in raw_value.replace("\n", ",").split(",")
+        if k.strip()
+    ]
 
 
 class KeyRotator:
-    """Manages round-robin rotation across multiple Groq API keys with rate-limit failover."""
+    """Round-robin OpenAI-compatible client rotator supporting Gemini and OpenRouter keys."""
 
-    def __init__(self):
-        keys = []
-        # 1. Check comma-separated variable
-        env_keys = os.getenv("GROQ_API_KEYS", "")
-        if env_keys:
-            keys.extend([k.strip() for k in env_keys.split(",") if k.strip()])
+    def __init__(self, provider: str = "gemini"):
+        self.provider = (provider or "gemini").strip().lower()
+        keys: List[str] = []
+        default_headers: Optional[Dict[str, str]] = None
 
-        # 2. Check individual GROQ_API_KEY / GROQ_API_KEY_1, _2, etc.
-        single_key = os.getenv("GROQ_API_KEY")
-        if single_key and single_key not in keys:
-            keys.append(single_key.strip())
+        if self.provider == "openrouter":
+            for k in _parse_keys(os.getenv("OPENROUTER_API_KEYS", "")):
+                if k not in keys:
+                    keys.append(k)
+            single_or = (os.getenv("OPENROUTER_API_KEY") or "").strip().strip("'").strip('"')
+            if single_or and single_or not in keys:
+                keys.append(single_or)
+            idx = 1
+            while True:
+                numbered = (os.getenv(f"OPENROUTER_API_KEY_{idx}") or "").strip().strip("'").strip('"')
+                if numbered and numbered not in keys:
+                    keys.append(numbered)
+                    idx += 1
+                else:
+                    break
 
-        idx = 1
-        while True:
-            numbered_key = os.getenv(f"GROQ_API_KEY_{idx}")
-            if numbered_key and numbered_key.strip() not in keys:
-                keys.append(numbered_key.strip())
-                idx += 1
-            else:
-                break
+            base_url = (os.getenv("OPENROUTER_BASE_URL") or "[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)").strip()
+            default_headers = {
+                "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "[https://politymentor.com](https://politymentor.com)"),
+                "X-Title": os.getenv("OPENROUTER_APP_NAME", "Polity Mentor"),
+            }
+        else:
+            for k in _parse_keys(os.getenv("GEMINI_API_KEYS", "")):
+                if k not in keys:
+                    keys.append(k)
+            for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                single = (os.getenv(env_name) or "").strip().strip("'").strip('"')
+                if single and single not in keys:
+                    keys.append(single)
+            idx = 1
+            while True:
+                numbered = (os.getenv(f"GEMINI_API_KEY_{idx}") or "").strip().strip("'").strip('"')
+                if numbered and numbered not in keys:
+                    keys.append(numbered)
+                    idx += 1
+                else:
+                    break
+
+            base_url = (os.getenv("GEMINI_BASE_URL") or DEFAULT_GEMINI_BASE_URL).strip()
 
         if not keys:
-            raise ValueError("No GROQ API keys found in .env (set GROQ_API_KEYS or GROQ_API_KEY)")
+            raise ValueError(
+                f"No API keys found in .env for provider '{self.provider}'."
+            )
 
         self.keys = keys
+        self.base_url = base_url
         self._pool = itertools.cycle(keys)
-        self.clients = {k: Groq(api_key=k) for k in keys}
-        print(f"[✓] KeyRotator initialized with {len(self.keys)} active Groq keys.")
+        self._http_client = httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0))
+        self.clients = {
+            k: OpenAI(
+                api_key=k,
+                base_url=base_url,
+                http_client=self._http_client,
+                default_headers=default_headers,
+            )
+            for k in keys
+        }
+        print(f"[✓] KeyRotator ({self.provider}) initialized with {len(self.keys)} active key(s).")
 
-    def get_next_client(self) -> tuple[str, Groq]:
+    def get_next_client(self) -> tuple[str, OpenAI]:
         key = next(self._pool)
         return key, self.clients[key]
 
@@ -117,6 +172,7 @@ def sanitize_path(value: Optional[str]) -> str:
     val = re.sub(r'[:*?"<>|]', '', val)
     return val[:60].strip() or "General"
 
+
 def countdown_sleep(seconds: int = 5):
     for remaining in range(seconds, 0, -1):
         sys.stdout.write(f"\r    [⏳ Pace Cooldown] {remaining:2d}s...")
@@ -126,10 +182,32 @@ def countdown_sleep(seconds: int = 5):
     sys.stdout.flush()
 
 
+def _is_rate_or_transient_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(
+        token in msg
+        for token in (
+            "429",
+            "rate limit",
+            "rate_limit",
+            "quota",
+            "resource_exhausted",
+            "too many requests",
+            "502",
+            "503",
+            "504",
+            "overloaded",
+            "temporarily unavailable",
+            "timeout",
+            "connection",
+        )
+    )
+
+
 class EditorialPIBClassifier:
     def __init__(self):
-        self.rotator = KeyRotator()
-        self.model = "openai/gpt-oss-120b"
+        self.rotator = KeyRotator(provider="gemini")
+        self.model = (os.getenv("CLASSIFIER_MODEL") or "gemini-3.5-flash-lite").strip()
         self.storage = NewspaperStorage()
 
     def classify_article(self, title: str, text: str) -> ClassificationResult:
@@ -140,7 +218,6 @@ class EditorialPIBClassifier:
             article_text=truncated_text
         )
 
-        # Retry through all available keys if a 429 rate limit is encountered
         attempts = 0
         max_attempts = len(self.rotator.keys)
 
@@ -155,19 +232,19 @@ class EditorialPIBClassifier:
                         {"role": "user", "content": prompt_content}
                     ],
                     response_format={"type": "json_object"},
-                    temperature=0.1
                 )
-                return ClassificationResult.model_validate_json(completion.choices[0].message.content)
-            except RateLimitError:
-                attempts += 1
-                print(f"\n    [!] Rate limited on key {key_preview}. Rotating immediately to next key...")
-                time.sleep(1)
+                raw_json = strip_json_fences(completion.choices[0].message.content)
+                return ClassificationResult.model_validate_json(raw_json)
             except Exception as e:
-                print(f"\n    [!] Error on key {key_preview}: {e}")
-                raise e
+                if _is_rate_or_transient_error(e):
+                    attempts += 1
+                    print(f"\n    [!] Transient/rate-limit error on key {key_preview}: {str(e)[:80]}. Rotating key...")
+                    time.sleep(1)
+                else:
+                    print(f"\n    [!] Error on key {key_preview}: {e}")
+                    raise e
 
-        # If all keys were exhausted due to rate limiting, pause briefly before one final attempt
-        print("    [!] All keys currently rate limited. Waiting 15s...")
+        print("    [!] All Gemini keys hit rate/transient limits. Waiting 15s before final attempt...")
         time.sleep(15)
         _, client = self.rotator.get_next_client()
         completion = client.chat.completions.create(
@@ -177,15 +254,14 @@ class EditorialPIBClassifier:
                 {"role": "user", "content": prompt_content}
             ],
             response_format={"type": "json_object"},
-            temperature=0.1
         )
-        return ClassificationResult.model_validate_json(completion.choices[0].message.content)
+        raw_json = strip_json_fences(completion.choices[0].message.content)
+        return ClassificationResult.model_validate_json(raw_json)
 
     def process_object(self, raw_key: str) -> bool:
         filename = raw_key.split("/")[-1]
         article_id = filename.replace(".json", "")
 
-        # 1. Deduplication check: Has it been classified already?
         classification_marker = f"newspaper/classifications/{article_id}.json"
         if self.storage.object_exists(classification_marker):
             return False
@@ -209,7 +285,6 @@ class EditorialPIBClassifier:
         print(f"\n[+] Evaluating: {title[:55]}... ({pub})")
         res = self.classify_article(title, text)
 
-        # 2. Persist classification metadata index
         classification_data = res.model_dump()
         classification_data["article_id"] = article_id
         classification_data["publication"] = pub
@@ -218,7 +293,6 @@ class EditorialPIBClassifier:
 
         self.storage.put_json(classification_marker, classification_data)
 
-# 3. Flat Polity Path: newspaper/classified/{chapter_name}/{article_id}.json
         if res.is_relevant and res.chapter_number and is_valid_chapter(res.chapter_number):
             chapter_name = get_chapter_title(res.chapter_number)
             chapter_dir = sanitize_path(chapter_name)
@@ -253,16 +327,12 @@ def run_classifier(limit: int = 15, cooldown_seconds: int = 5):
     print(f"Target Bucket: {storage.bucket} | Model: {classifier.model} | Pacing: {cooldown_seconds}s")
     print("=" * 80)
 
-    # 1. Fetch raw items
     all_newspaper_objects = storage.list_objects(prefix="newspaper/")
-
-    # 2. Filter strictly for raw sources
     raw_keys = [
         k for k in all_newspaper_objects
         if not k.startswith(("newspaper/classified/", "newspaper/classifications/"))
     ]
 
-    # 3. Filter out files already classified
     unprocessed_keys = []
     for k in raw_keys:
         art_id = k.split("/")[-1].replace(".json", "")
@@ -288,4 +358,4 @@ def run_classifier(limit: int = 15, cooldown_seconds: int = 5):
 
 
 if __name__ == "__main__":
-    run_classifier(limit=400,cooldown_seconds=5)
+    run_classifier(limit=100, cooldown_seconds=15)

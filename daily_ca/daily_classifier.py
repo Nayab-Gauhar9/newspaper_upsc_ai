@@ -4,7 +4,9 @@ import time
 import itertools
 from typing import Optional
 from dotenv import load_dotenv
-from groq import Groq, RateLimitError
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError
 from pydantic import BaseModel, Field, model_validator
 
 from src.storage.minio_client import NewspaperStorage
@@ -16,28 +18,28 @@ from src.classifiers.taxonomy import (
 
 load_dotenv()
 
-# Formatted Laxmikanth 8th Edition Chapter Taxonomy (1–92)
+# Formatted Laxmikanth 8th Edition Chapter Taxonomy (1-92)
 TAXONOMY_STRING = "\n".join(
     [f"{num}: {title}" for num, title in LAXMIKANTH_8TH_EDITION.items()]
 )
 
 
-class KeyRotator:
-    """Manages round-robin rotation across multiple Groq API keys with rate-limit failover."""
+class GeminiKeyRotator:
+    """Manages round-robin rotation across multiple Google Gemini API keys with rate-limit failover."""
 
     def __init__(self):
         keys = []
-        env_keys = os.getenv("GROQ_API_KEYS", "")
+        env_keys = os.getenv("GEMINI_API_KEYS", "")
         if env_keys:
             keys.extend([k.strip() for k in env_keys.split(",") if k.strip()])
 
-        single_key = os.getenv("GROQ_API_KEY")
+        single_key = os.getenv("GEMINI_API_KEY")
         if single_key and single_key.strip() not in keys:
             keys.append(single_key.strip())
 
         idx = 1
         while True:
-            numbered_key = os.getenv(f"GROQ_API_KEY_{idx}")
+            numbered_key = os.getenv(f"GEMINI_API_KEY_{idx}")
             if numbered_key and numbered_key.strip() not in keys:
                 keys.append(numbered_key.strip())
                 idx += 1
@@ -46,15 +48,15 @@ class KeyRotator:
 
         if not keys:
             raise ValueError(
-                "No GROQ API keys found in .env (set GROQ_API_KEYS or GROQ_API_KEY)"
+                "No Gemini API keys found in .env (set GEMINI_API_KEYS or GEMINI_API_KEY)"
             )
 
         self.keys = keys
         self._pool = itertools.cycle(keys)
-        self.clients = {k: Groq(api_key=k) for k in keys}
-        print(f"[✓] KeyRotator initialized with {len(self.keys)} active Groq keys.")
+        self.clients = {k: genai.Client(api_key=k) for k in keys}
+        print(f"[✓] GeminiKeyRotator initialized with {len(self.keys)} active Gemini keys.")
 
-    def get_next_client(self) -> tuple[str, Groq]:
+    def get_next_client(self) -> tuple[str, genai.Client]:
         key = next(self._pool)
         return key, self.clients[key]
 
@@ -83,7 +85,6 @@ class ClassificationResult(BaseModel):
 
     @model_validator(mode="after")
     def enforce_strict_gs2_consistency(self) -> "ClassificationResult":
-        # Enforce strict consistency between is_relevant and chapter_number
         if not self.is_relevant:
             self.chapter_number = None
             self.topic = None
@@ -106,7 +107,7 @@ Your ONLY job is to filter out non-GS-II noise and retain articles that genuinel
 4. Judiciary & Dispute Redressal: Supreme Court, High Courts, tribunals, judicial review, judicial activism, PILs, and landmark constitutional/statutory interpretations.
 5. Constitutional, Statutory & Regulatory Bodies: Appointment, powers, functions, and accountability of ECI, CAG, UPSC, Finance Commission, NCSC, NCST, NCBC, NHRC, CVC, CIC, Lokpal, CBI, TRAI, SEBI, etc.
 6. Governance, Transparency & Social Justice: Government policies/interventions for development, statutory/regulatory frameworks, e-governance, RTI, citizen charters, civil services reforms, and welfare mechanisms for vulnerable sections.
-7. International Relations (Chapters 85–92): India and its neighborhood, bilateral/regional/global groupings and agreements involving India, and important international institutions/treaties.
+7. International Relations (Chapters 85-92): India and its neighborhood, bilateral/regional/global groupings and agreements involving India, and important international institutions/treaties.
 
 STRICT EXCLUSION RULES (MUST SET "is_relevant": false):
 - Pure GS-III Economy/Markets: Stock indices, corporate earnings, quarterly GDP/CPI/WPI data, RBI repo rate/liquidity updates, routine trade/export numbers, or infrastructure contracts without statutory/regulatory/federal governance focus.
@@ -134,7 +135,7 @@ Instructions:
 - Keep "reason" sharp and under 25 words.
 - Output ONLY the JSON object.
 
-Laxmikanth Chapters (1–92):
+Laxmikanth Chapters (1-92):
 {chapters}
 
 Article Title:
@@ -144,7 +145,7 @@ Article Text:
 {article_text}"""
 
 
-def countdown_sleep(seconds: int = 5):
+def countdown_sleep(seconds: int = 3):
     for remaining in range(seconds, 0, -1):
         sys.stdout.write(f"\r    [⏳ Pace Cooldown] {remaining:2d}s...")
         sys.stdout.flush()
@@ -156,11 +157,28 @@ def countdown_sleep(seconds: int = 5):
 class DailyPolityClassifier:
     def __init__(self):
         self.storage = NewspaperStorage()
-        self.rotator = KeyRotator()
-        self.model = "openai/gpt-oss-120b"
+        self.rotator = GeminiKeyRotator()
+        self.model = "gemini-3.5-flash-lite"
+
+    def _call_gemini(self, client: genai.Client, prompt: str) -> ClassificationResult:
+        response = client.models.generate_content(
+            model=self.model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_schema=ClassificationResult,
+                temperature=0.05,
+            ),
+        )
+        if getattr(response, "parsed", None) is not None:
+            if isinstance(response.parsed, ClassificationResult):
+                return response.parsed
+            return ClassificationResult.model_validate(response.parsed)
+        return ClassificationResult.model_validate_json(response.text)
 
     def evaluate_polity_relevance(self, title: str, text: str) -> ClassificationResult:
-        """Evaluates article text strictly for UPSC GS-II relevance using round-robin Groq API rotation."""
+        """Evaluates article text strictly for UPSC GS-II relevance using round-robin Gemini API rotation."""
         prompt = HUMAN_PROMPT_TEMPLATE.format(
             chapters=TAXONOMY_STRING,
             title=title,
@@ -172,49 +190,30 @@ class DailyPolityClassifier:
         while attempts < max_attempts:
             key, client = self.rotator.get_next_client()
             try:
-                completion = client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt},
-                    ],
-                    response_format={"type": "json_object"},
-                    temperature=0.05,
-                )
-                return ClassificationResult.model_validate_json(
-                    completion.choices[0].message.content
-                )
-            except RateLimitError:
+                return self._call_gemini(client, prompt)
+            except APIError as e:
                 attempts += 1
-                print(f"    [!] Groq 429 rate limit on key ...{key[-6:]}. Rotating...")
+                code = getattr(e, "code", None)
+                if code == 429 or "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                    print(f"    [!] Gemini 429 rate limit on key ...{key[-6:]}. Rotating...")
+                else:
+                    print(f"    [!] Gemini API error on key ...{key[-6:]}: {e}")
                 time.sleep(1.0)
             except Exception as e:
                 attempts += 1
-                print(f"    [!] Groq rotation on key ...{key[-6:]}: {e}")
+                print(f"    [!] Gemini rotation on key ...{key[-6:]}: {e}")
                 time.sleep(1.0)
 
-        # Fallback pause if all keys hit rate limits
-        print("    [!] All keys rate-limited. Pausing 15s...")
-        time.sleep(15.0)
+        print("    [!] All Gemini keys rate-limited. Pausing 30s...")
+        time.sleep(30.0)
         _, client = self.rotator.get_next_client()
-        completion = client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.05,
-        )
-        return ClassificationResult.model_validate_json(
-            completion.choices[0].message.content
-        )
+        return self._call_gemini(client, prompt)
 
     def run_classifier(
         self,
         target_date: Optional[str] = None,
         limit: Optional[int] = None,
-        cooldown_seconds: int = 4,
+        cooldown_seconds: int = 3,
     ):
         """
         Scans daily_press/ across all dates or a target date.
@@ -226,23 +225,18 @@ class DailyPolityClassifier:
         print(f"Bucket: {self.storage.bucket} | Model: {self.model}")
         print("=" * 80)
 
-        # 1. Discover all raw objects across daily_press
         all_objects = self.storage.list_objects(prefix="daily_press/")
         raw_keys = [
             k for k in all_objects
             if "/raw/" in k and k.endswith(".json")
         ]
 
-        # Filter by specific date if requested (e.g. "2026-09-17" or "2026-10-25")
         if target_date:
             raw_keys = [k for k in raw_keys if f"/{target_date}/" in k]
 
-        # Sort chronologically so backlog processes in order
         raw_keys.sort()
-
         print(f"Discovered {len(raw_keys)} total raw files.")
 
-        # 2. Idempotency Check: Filter out already processed items
         unprocessed_keys = []
         for raw_key in raw_keys:
             classified_key = raw_key.replace("/raw/", "/classified/")
@@ -281,7 +275,6 @@ class DailyPolityClassifier:
             classified_key = raw_key.replace("/raw/", "/classified/")
             unclassified_key = raw_key.replace("/raw/", "/unclassified/")
 
-            # 3. Non-Destructive Partitioning (Exact Existing Schema)
             if res.is_relevant and res.chapter_number and is_valid_chapter(res.chapter_number):
                 chapter_name = get_chapter_title(res.chapter_number)
                 classified_payload = {
@@ -320,4 +313,4 @@ class DailyPolityClassifier:
 
 if __name__ == "__main__":
     classifier = DailyPolityClassifier()
-    classifier.run_classifier(target_date="2026-11-18", limit=None, cooldown_seconds=3)
+    classifier.run_classifier(target_date="2026-12-16", limit=None, cooldown_seconds=10)

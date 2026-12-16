@@ -1,11 +1,12 @@
 # src/api/routes/issues.py
 import json
 import os
+import re
 import time
 import zoneinfo
 from collections import defaultdict
 from datetime import datetime, time as dtime, timedelta
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
 import requests
@@ -109,7 +110,7 @@ def invalidate_dossier_cache(issue_slug: str, r_cache):
 
 
 # ─────────────────────────────────────────────────────────────
-# Utility Serialization
+# Utility Serialization & Dialectic Structuring
 # ─────────────────────────────────────────────────────────────
 def get_ist_today_utc_bounds():
     """Calculates IST 00:00:00 to 23:59:59 converted to UTC timestamps for DB queries."""
@@ -117,6 +118,164 @@ def get_ist_today_utc_bounds():
     start_ist = datetime.combine(now_ist.date(), dtime.min, tzinfo=IST)
     end_ist = datetime.combine(now_ist.date(), dtime.max, tzinfo=IST)
     return start_ist.astimezone(UTC), end_ist.astimezone(UTC)
+
+
+def _split_top_level_semicolons(text: str) -> List[str]:
+    """Splits on ';' only when parenthesis depth is 0 so citations stay intact."""
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+            buf.append(ch)
+        elif ch == ";" and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf.clear()
+        else:
+            buf.append(ch)
+
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_balanced_refs(clause: str) -> Tuple[str, List[str]]:
+    """Extracts `(Ref: ...)` blocks (handling nested parentheses) and returns clean text + refs."""
+    work = clause.strip()
+    refs: List[str] = []
+    ref_start_re = re.compile(r"\(Ref:\s*", re.IGNORECASE)
+
+    while True:
+        m = ref_start_re.search(work)
+        if not m:
+            break
+
+        start_idx = m.start()
+        depth = 0
+        end_idx = -1
+
+        for i in range(start_idx, len(work)):
+            if work[i] == "(":
+                depth += 1
+            elif work[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+
+        if end_idx != -1:
+            inner = work[m.end():end_idx]
+            for r in _split_top_level_semicolons(inner):
+                cleaned_r = re.sub(r"\s+", " ", r).strip()
+                if cleaned_r:
+                    refs.append(cleaned_r)
+            work = f"{work[:start_idx]} {work[end_idx + 1:]}".strip()
+        else:
+            inner = work[m.end():]
+            for r in _split_top_level_semicolons(inner):
+                cleaned_r = re.sub(r"\s+", " ", r).strip()
+                if cleaned_r:
+                    refs.append(cleaned_r)
+            work = work[:start_idx].strip()
+            break
+
+    cleaned_text = re.sub(r"\s+", " ", work)
+    cleaned_text = re.sub(r"\s+([.,;:])", r"\1", cleaned_text)
+
+    open_cnt = cleaned_text.count("(")
+    close_cnt = cleaned_text.count(")")
+    while close_cnt > open_cnt and cleaned_text.endswith(")"):
+        cleaned_text = cleaned_text[:-1].rstrip()
+        close_cnt -= 1
+
+    return cleaned_text.strip(), refs
+
+
+def _split_dialectic_claim(core_claim: str) -> Tuple[str, str]:
+    """
+    Splits `core_claim` into `(raw_thesis, raw_antithesis)` across common markers:
+    `| CRITIQUE:`, `| ANTITHESIS:`, newline/whitespace `CRITIQUE:` / `ANTITHESIS:`.
+    """
+    split_patterns = [
+        re.compile(r"\s*\|+\s*(CRITIQUE|ANTITHESIS)\s*[:\-–—]?\s*", re.IGNORECASE),
+        re.compile(r"(?:^|[\r\n]+|\s{2,})(CRITIQUE|ANTITHESIS)\s*[:\-–—]\s*", re.IGNORECASE),
+    ]
+
+    for pat in split_patterns:
+        match = pat.search(core_claim)
+        if match:
+            raw_thesis = core_claim[:match.start()]
+            raw_antithesis = core_claim[match.end():]
+            return raw_thesis, raw_antithesis
+
+    return core_claim, ""
+
+
+def parse_dialectic_sections(core_claim: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """Returns structured `thesis_points` and `antithesis_points` from `core_claim`."""
+    if not core_claim or not core_claim.strip():
+        return {"thesis_points": [], "antithesis_points": []}
+
+    raw_thesis, raw_antithesis = _split_dialectic_claim(core_claim)
+
+    raw_thesis = re.sub(r"^\s*(THESIS|PRO)\s*[:\-–—]?\s*", "", raw_thesis, flags=re.IGNORECASE).strip()
+    raw_antithesis = re.sub(
+        r"^\s*(CRITIQUE|ANTITHESIS|CON)\s*[:\-–—]?\s*",
+        "",
+        raw_antithesis,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    def build_points(section_text: str) -> List[Dict[str, Any]]:
+        if not section_text:
+            return []
+        out: List[Dict[str, Any]] = []
+        for clause in _split_top_level_semicolons(section_text):
+            point_text, refs = _extract_balanced_refs(clause)
+            if point_text:
+                out.append({
+                    "point_text": point_text,
+                    "references": refs,
+                })
+        return out
+
+    return {
+        "thesis_points": build_points(raw_thesis),
+        "antithesis_points": build_points(raw_antithesis),
+    }
+
+
+def _serialize_edge_item(edge: IssueGraphEdgeModel) -> Dict[str, Any]:
+    """Serializes an edge and always attaches structured `thesis_points` and `antithesis_points`."""
+    try:
+        base = GraphEdgeOut.model_validate(edge).model_dump(mode="json")
+    except Exception:
+        base = {
+            "edge_id": str(getattr(edge, "edge_id", "")),
+            "issue_slug": getattr(edge, "issue_slug", ""),
+            "prid": getattr(edge, "prid", None),
+            "publication": getattr(edge, "publication", None),
+            "event_date": edge.event_date.isoformat() if getattr(edge, "event_date", None) else None,
+            "perspective_stance": getattr(edge, "perspective_stance", None),
+            "core_claim": getattr(edge, "core_claim", None),
+            "legal_anchors": getattr(edge, "legal_anchors", None) or [],
+            "prelims_event_facts": getattr(edge, "prelims_event_facts", None),
+            "created_at": edge.created_at.isoformat() if getattr(edge, "created_at", None) else None,
+        }
+
+    parsed = parse_dialectic_sections(getattr(edge, "core_claim", None))
+    base["thesis_points"] = parsed["thesis_points"]
+    base["antithesis_points"] = parsed["antithesis_points"]
+    return base
 
 
 def _serialize_dossier_item(d: IssueDossierModel) -> dict:
@@ -177,7 +336,6 @@ def get_dossiers_updated_today(
     cache_key = f"dossiers:feed:updated-today:{limit}"
     start_time = time.perf_counter()
 
-    # 1. Check Redis Cache
     if r_cache:
         try:
             cached_data = r_cache.get(cache_key)
@@ -190,7 +348,6 @@ def get_dossiers_updated_today(
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
 
-    # 2. Query Today's Dossiers using IST bounds
     start_utc, end_utc = get_ist_today_utc_bounds()
 
     stmt = (
@@ -204,7 +361,6 @@ def get_dossiers_updated_today(
     )
     dossiers = db.scalars(stmt).all()
 
-    # 3. Fallback to latest 5 if today has no updates
     is_fallback = False
     if not dossiers:
         is_fallback = True
@@ -217,7 +373,6 @@ def get_dossiers_updated_today(
 
     results = [_serialize_dossier_item(d) for d in dossiers]
 
-    # 4. Populate Redis Cache
     if r_cache:
         try:
             r_cache.setex(
@@ -254,7 +409,6 @@ def get_dossiers_grouped_by_chapter(
     cache_key = f"dossiers:by-chapter:{normalized_status}"
     ttl = CACHE_TTL_TODAY if normalized_status == "today" else CACHE_TTL_2_HOURS
 
-    # 1. Attempt Redis Read
     if r_cache:
         try:
             cached_data = r_cache.get(cache_key)
@@ -267,7 +421,6 @@ def get_dossiers_grouped_by_chapter(
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
 
-    # 2. Database Fallback (Cache Miss)
     stmt = select(IssueDossierModel)
 
     if normalized_status == "today":
@@ -300,7 +453,6 @@ def get_dossiers_grouped_by_chapter(
         response.headers["X-Response-Time"] = f"{duration_ms:.2f}ms"
         return []
 
-    # 3. Group records by chapter_name
     grouped_data = defaultdict(list)
     for d in dossiers:
         chapter = d.chapter_name or "General Constitutional Issues"
@@ -315,7 +467,6 @@ def get_dossiers_grouped_by_chapter(
         for chap, items in grouped_data.items()
     ]
 
-    # 4. Save to Redis
     if r_cache:
         try:
             r_cache.setex(
@@ -533,6 +684,7 @@ def get_chapters_summary(
 def get_dossier_detail(
     issue_slug: str,
     response: Response,
+    refresh: bool = Query(False, description="Bypass Redis cache and rebuild payload"),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
@@ -540,8 +692,7 @@ def get_dossier_detail(
     normalized_slug = issue_slug.strip().lower()
     cache_key = f"dossier:detail:{normalized_slug}"
 
-    # 1. Fast Path: In-memory Redis (~15ms)
-    if r_cache:
+    if not refresh and r_cache:
         try:
             cached_data = r_cache.get(cache_key)
             if cached_data:
@@ -551,7 +702,6 @@ def get_dossier_detail(
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
 
-    # 2. Slow Path: Neon DB Query
     stmt = (
         select(IssueDossierModel)
         .where(IssueDossierModel.issue_slug == normalized_slug)
@@ -565,15 +715,20 @@ def get_dossier_detail(
             detail=f"Issue dossier '{issue_slug}' was not found.",
         )
 
-    # 3. Serialize and save to Redis (24 Hours)
     payload = IssueDossierDetailOut.model_validate(dossier).model_dump(mode="json")
+    if isinstance(payload.get("edges"), list):
+        sorted_edges = sorted(
+            dossier.edges or [],
+            key=lambda e: (e.event_date or datetime.min.date(), e.created_at or datetime.min),
+        )
+        payload["edges"] = [_serialize_edge_item(e) for e in sorted_edges]
+
     if r_cache:
         try:
             r_cache.setex(cache_key, CACHE_TTL_DOSSIER, json.dumps(payload))
         except Exception as e:
             print(f"[!] Redis write error for {cache_key}: {e}")
 
-    # 4. Instruct Cloudflare Edge to cache for 24h
     response.headers["Cache-Control"] = "public, max-age=300, s-maxage=86400, stale-while-revalidate=600"
     response.headers["X-Cache"] = "MISS"
     return payload
@@ -587,6 +742,7 @@ def get_dossier_detail(
 def get_dossier_timeline(
     issue_slug: str,
     response: Response,
+    refresh: bool = Query(False, description="Bypass Redis cache and rebuild payload"),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
@@ -594,7 +750,7 @@ def get_dossier_timeline(
     normalized_slug = issue_slug.strip().lower()
     cache_key = f"dossier:timeline:{normalized_slug}"
 
-    if r_cache:
+    if not refresh and r_cache:
         try:
             cached = r_cache.get(cache_key)
             if cached:
@@ -623,7 +779,7 @@ def get_dossier_timeline(
                 detail=f"Issue dossier '{issue_slug}' was not found.",
             )
 
-    payload = [GraphEdgeOut.model_validate(e).model_dump(mode="json") for e in edges]
+    payload = [_serialize_edge_item(e) for e in edges]
     if r_cache:
         try:
             r_cache.setex(cache_key, CACHE_TTL_DOSSIER, json.dumps(payload))

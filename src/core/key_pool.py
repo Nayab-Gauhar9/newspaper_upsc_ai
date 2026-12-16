@@ -50,14 +50,30 @@ class GroqKeyPool:
             self._index = (self._index + 1) % len(self.clients)
             return client
 
-    def execute_with_failover(self, func, max_retries: int = 4):
+    @staticmethod
+    def _is_token_limit_error(err_str: str) -> bool:
+        return any(
+            marker in err_str
+            for marker in [
+                "request too large",
+                "tokens per minute (tpm)",
+                "max_tokens",
+                "max_completion_tokens",
+                "context_length_exceeded",
+                "maximum context length",
+                "token limit",
+            ]
+        )
+
+    def execute_with_failover(self, func, max_retries: int = 5):
         """
-        Executes a call with automatic rotation across keys if 429 occurs.
+        Executes a call in round-robin order across keys with up to max_retries (default 5)
+        on transient/rate-limit errors, stopping immediately on token/context limit errors.
         """
         if not self.clients:
             raise RuntimeError("No Groq clients available in key pool.")
 
-        attempts = min(len(self.clients), max_retries)
+        attempts = max(1, int(max_retries))
         last_error = None
 
         for attempt in range(attempts):
@@ -68,8 +84,12 @@ class GroqKeyPool:
                 err_str = str(e).lower()
                 last_error = e
 
-                if any(x in err_str for x in ["429", "rate_limit", "rate limit", "resource_exhausted", "too many requests"]):
-                    print(f"[!] Groq rate limit hit (attempt {attempt + 1}/{attempts}). Cycling to next key...")
+                if self._is_token_limit_error(err_str):
+                    print(f"[!] Token/context limit hit on attempt {attempt + 1}/{attempts}. Stopping retries.")
+                    raise e
+
+                if any(x in err_str for x in ["429", "rate_limit", "rate limit", "resource_exhausted", "too many requests", "502", "503", "504", "overloaded", "temporarily unavailable"]):
+                    print(f"[!] Retryable Groq error (attempt {attempt + 1}/{attempts}). Rotating in round-robin to next key...")
                     continue
 
                 raise e

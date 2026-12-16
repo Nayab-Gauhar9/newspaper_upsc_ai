@@ -3,7 +3,6 @@ import re
 import json
 import tempfile
 import requests
-from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 
@@ -18,9 +17,9 @@ from src.services.social_slide_renderer import (
     render_slide_6
 )
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 
-GROQ_SYSTEM_PROMPT = """
+NVIDIA_SYSTEM_PROMPT = """
 You are a senior constitutional scholar and UPSC GS-II mentor.
 Analyze the provided database record of a Constitutional Article in rigorous depth.
 
@@ -88,9 +87,9 @@ Return STRICT JSON ONLY matching this exact structure:
 }
 """
 
-def synthesize_article_with_groq(article: ConstitutionalArticleModel) -> dict:
-    if not GROQ_API_KEY:
-        raise ValueError("GROQ_API_KEY environment variable is missing.")
+def synthesize_article_with_nvidia(article: ConstitutionalArticleModel) -> dict:
+    if not NVIDIA_API_KEY:
+        raise ValueError("NVIDIA_API_KEY environment variable is missing.")
 
     evolution = article.evolution_trajectory or {}
     cad = evolution.get("cad_crucible", {})
@@ -107,22 +106,55 @@ def synthesize_article_with_groq(article: ConstitutionalArticleModel) -> dict:
     }
 
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Authorization": f"Bearer {NVIDIA_API_KEY}",
         "Content-Type": "application/json"
     }
     body = {
-        "model": "openai/gpt-oss-120b",
+        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "messages": [
-            {"role": "system", "content": GROQ_SYSTEM_PROMPT},
+            {"role": "system", "content": NVIDIA_SYSTEM_PROMPT},
             {"role": "user", "content": f"Deconstruct and synthesize this constitutional article record:\n{json.dumps(db_payload)}"}
         ],
         "response_format": {"type": "json_object"},
         "temperature": 0.1
     }
 
-    res = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=body, timeout=45)
-    res.raise_for_status()
-    payload = json.loads(res.json()["choices"][0]["message"]["content"])
+    last_err = None
+    res = None
+    for attempt in range(3):
+        try:
+            res = requests.post(
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                headers=headers,
+                json=body,
+                timeout=(15, 180)
+            )
+            res.raise_for_status()
+            break
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, requests.exceptions.HTTPError) as exc:
+            last_err = exc
+            if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None and exc.response.status_code < 500 and exc.response.status_code != 429:
+                raise
+            if attempt == 2:
+                raise RuntimeError(f"NVIDIA API request failed after 3 attempts: {last_err}") from last_err
+    msg = res.json()["choices"][0]["message"]
+    raw_content = (msg.get("content") or "").strip()
+    if not raw_content:
+        raw_content = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    if not raw_content:
+        raise ValueError("NVIDIA model returned empty content.")
+    if raw_content.startswith("```"):
+        raw_content = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw_content)
+        raw_content = re.sub(r"\s*```$", "", raw_content).strip()
+    try:
+        payload = json.loads(raw_content)
+    except json.JSONDecodeError:
+        start = raw_content.find("{")
+        end = raw_content.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            payload = json.loads(raw_content[start : end + 1])
+        else:
+            raise
 
     if len(payload.get("slides", [])) > 1 and not payload["slides"][1].get("cad_quote") and cad_quote:
         payload["slides"][1]["cad_quote"] = cad_quote
@@ -201,7 +233,7 @@ def generate_campaign_for_article(db: Session, article_query: str) -> SocialCamp
     if not article:
         raise ValueError(f"Article '{article_query}' not found in database.")
 
-    payload = synthesize_article_with_groq(article)
+    payload = synthesize_article_with_nvidia(article)
     slides = payload.get("slides", [])
 
     campaign = SocialCampaignQueue(

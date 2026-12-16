@@ -4,7 +4,7 @@ from typing import Optional
 from dotenv import load_dotenv
 
 from src.storage.minio_client import NewspaperStorage
-from src.classifiers.editorial_classifier import KeyRotator
+from src.classifiers.editorial_classifier import KeyRotator, strip_json_fences
 from src.classifiers.prompts import (
     PHD_UPSC_SYSTEM_PROMPT,
     TOPIC_EVOLUTION_USER_PROMPT,
@@ -22,8 +22,8 @@ class NewspaperSynthesisPipeline:
 
     def __init__(self):
         self.storage = NewspaperStorage()
-        self.rotator = KeyRotator()
-        self.model = "openai/gpt-oss-120b"
+        self.rotator = KeyRotator(provider="gemini")
+        self.model = (os.getenv("SYNTHESIS_MODEL") or "gemini-3.5-flash-lite").strip()
 
     def synthesize_intelligence(
         self,
@@ -45,9 +45,11 @@ class NewspaperSynthesisPipeline:
 
         attempts = 0
         max_attempts = len(self.rotator.keys)
+        last_error: Optional[Exception] = None
 
         while attempts < max_attempts:
             key, client = self.rotator.get_next_client()
+            key_preview = f"...{key[-6:]}"
             try:
                 resp = client.chat.completions.create(
                     model=self.model,
@@ -56,19 +58,18 @@ class NewspaperSynthesisPipeline:
                         {"role": "user", "content": prompt},
                     ],
                     response_format={"type": "json_object"},
-                    temperature=0.1,
                 )
-                return UPSCPhDIntelligence.model_validate_json(
-                    resp.choices[0].message.content
-                )
+                raw_json = strip_json_fences(resp.choices[0].message.content)
+                return UPSCPhDIntelligence.model_validate_json(raw_json)
             except Exception as e:
+                last_error = e
                 attempts += 1
                 print(
-                    f"    [!] Groq failure on key ...{key[-6:]}: {e}. Retrying next key..."
+                    f"    [!] Gemini synthesis error on key {key_preview}: {str(e)[:90]}. Retrying next key..."
                 )
                 time.sleep(1)
 
-        raise RuntimeError("All Groq API keys exhausted during synthesis.")
+        raise RuntimeError(f"All Gemini API keys exhausted during synthesis: {last_error}")
 
     def process_all_classified(
         self,
@@ -128,7 +129,7 @@ class NewspaperSynthesisPipeline:
             print(f"{'='*75}")
 
             try:
-                # 1. Synthesize via LLM
+                # 1. Synthesize via Gemini
                 intel = self.synthesize_intelligence(
                     chapter=chapter_name,
                     topic=topic,

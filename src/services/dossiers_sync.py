@@ -6,12 +6,11 @@ import hashlib
 from typing import Optional, List, Dict, Tuple
 from dotenv import load_dotenv
 
-from groq import Groq
 from sqlalchemy import select, text
 from src.database.session import SessionLocal
 from src.database.models import IssueDossierModel, IssueGraphEdgeModel
 from src.storage.minio_client import NewspaperStorage
-from src.classifiers.editorial_classifier import KeyRotator
+from src.classifiers.editorial_classifier import KeyRotator, strip_json_fences
 from src.storage.redis_cache import delete_cached_key, delete_cached_pattern
 
 load_dotenv()
@@ -69,10 +68,11 @@ def sanitize_prid(raw_id: str, clean_filename_id: str) -> str:
     for candidate in [raw_id, clean_filename_id]:
         if candidate and "_" in candidate and len(candidate) <= 30 and " " not in candidate:
             return candidate.strip()
-    
+
     base = raw_id or clean_filename_id
     short_hash = hashlib.md5(base.encode("utf-8")).hexdigest()[:10]
     return f"NOTE_{short_hash}"
+
 
 def evict_dossier_pipeline_cache(issue_slug: str):
     """
@@ -80,7 +80,7 @@ def evict_dossier_pipeline_cache(issue_slug: str):
     as well as list, feed, and admin overviews.
     """
     clean_slug = issue_slug.strip().lower()
-    
+
     # 1. Clear single dossier detail and timeline keys
     delete_cached_key(f"dossier:detail:{clean_slug}")
     delete_cached_key(f"dossier:timeline:{clean_slug}")
@@ -92,9 +92,10 @@ def evict_dossier_pipeline_cache(issue_slug: str):
     delete_cached_pattern("dossiers:list:*")
     delete_cached_pattern("dossiers:chapters:summary")
     delete_cached_pattern("dossiers:drills:*")
-    
+
     # 3. Clear dynamic sitemap XML so search engines pick up the new slug
     delete_cached_key("seo:sitemap:xml")
+
 
 class DossierGraphSync:
     """Stage 2: Graph Synchronizer with Fast LLM Semantic Broker.
@@ -104,8 +105,8 @@ class DossierGraphSync:
 
     def __init__(self):
         self.storage = NewspaperStorage()
-        self.rotator = KeyRotator()
-        self.broker_model = "openai/gpt-oss-120b"
+        self.rotator = KeyRotator(provider="gemini")
+        self.broker_model = (os.getenv("DOSSIER_BROKER_MODEL") or "gemini-3.5-flash-lite").strip()
 
     def _resolve_clustering_decision(
         self,
@@ -140,6 +141,7 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
 
         while attempts < max_attempts:
             key, client = self.rotator.get_next_client()
+            key_preview = f"...{key[-6:]}"
             try:
                 resp = client.chat.completions.create(
                     model=self.broker_model,
@@ -148,14 +150,16 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
                         {"role": "user", "content": user_prompt},
                     ],
                     response_format={"type": "json_object"},
-                    temperature=0.0,
                 )
-                data = json.loads(resp.choices[0].message.content)
-                match = data.get("match", False)
-                matched_slug = data.get("matched_slug", "").strip().lower()
-                new_slug = data.get("new_slug", "").strip().lower()
-                final_status = data.get("final_status", "active").strip().lower()
-                reasoning = data.get("reasoning", "")
+                raw_json = strip_json_fences(resp.choices[0].message.content)
+                data = json.loads(raw_json)
+                match = bool(data.get("match", False))
+                matched_slug = str(data.get("matched_slug") or "").strip().lower()
+                new_slug = str(data.get("new_slug") or "").strip().lower()
+                final_status = str(data.get("final_status") or "active").strip().lower()
+                if final_status not in ("active", "closed"):
+                    final_status = "active"
+                reasoning = str(data.get("reasoning") or "")
 
                 target_slug = matched_slug if match and matched_slug else new_slug
                 return match, target_slug, final_status, reasoning
@@ -163,9 +167,10 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
             except Exception as e:
                 last_error = str(e)
                 attempts += 1
+                print(f"  [!] Gemini broker error on key {key_preview}: {last_error[:80]}. Rotating...")
                 time.sleep(1.0)
 
-        print(f"  [⚠️ GROQ BROKER FALLBACK] {last_error[:80]}")
+        print(f"  [⚠️ GEMINI BROKER FALLBACK] {last_error[:80]}")
         return False, "", "active", "Key exhaustion fallback"
 
     def get_chapter_candidates(self, session, chapter_name: str, limit: int = 15) -> List[Dict[str, str]]:
@@ -194,7 +199,7 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
 
     def sync_note_to_graph(
         self, session, note_payload: dict, article_id: str, chapter_name: str
-    ):
+    ) -> bool:
         # 1. Base Attributes directly from Stage 1 schema
         pub = note_payload.get("publication") or note_payload.get("source") or "editorial"
         headline = (
@@ -224,8 +229,7 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
         incoming_event_facts = (
             note_payload.get("prelims_event_facts")
             or note_payload.get("prelims_facts")
-
-        or {}
+            or {}
         )
         if not incoming_event_facts and note_payload.get("prelims_practice_points"):
             incoming_event_facts = {
@@ -261,7 +265,7 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
         ).first()
         if existing_edge:
             print(f"  [-] Edge already exists for {article_id}. Skipping.")
-            return
+            return False
 
         # 4. Safe Deterministic Fallback Slug
         headline_slug = slugify(headline) if headline else ""
@@ -317,7 +321,7 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
             if mains_framework:
                 dossier.mains_framework = mains_framework
 
-# Cumulative set union on factsheet
+            # Cumulative set union on factsheet
             existing_factsheet = dossier.prelims_factsheet or {}
             merged_articles = sorted(list(set(
                 existing_factsheet.get("constitutional_articles", [])
@@ -381,8 +385,9 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
         print(f"  [✓] Linked edge: '{article_id}' -> '{dossier.issue_slug}'")
         evict_dossier_pipeline_cache(dossier.issue_slug)
         print(f"  [⚡] Purged Redis cache for dossier '{dossier.issue_slug}' and related feeds.")
-        
-    def run_sync(self, reset_db: bool = False):
+        return True
+
+    def run_sync(self, reset_db: bool = False, cooldown_seconds: float = 10.0):
         if reset_db:
             with SessionLocal() as db:
                 print("⚠️ [RESET] Truncating issue_graph_edges and issue_dossiers tables...")
@@ -402,9 +407,11 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
                 if k.endswith(".json")
             ]
 
-        print(f"\n[GRAPH SYNC] Found {len(note_keys)} smart note files in MinIO.")
+        print(f"\n[GRAPH SYNC] Found {len(note_keys)} smart note files in MinIO. Cooldown: {cooldown_seconds}s")
 
-        for key in note_keys:
+        synced_count = 0
+        for idx, key in enumerate(note_keys):
+            did_sync = False
             try:
                 payload = self.storage.get_json(key)
                 if not payload:
@@ -428,17 +435,23 @@ Evaluate if this new incoming event is a timeline development, aftermath, or par
                 article_id = sanitize_prid(raw_article_id, clean_filename_id)
 
                 with SessionLocal() as session:
-                    self.sync_note_to_graph(session, payload, article_id, chapter_name)
+                    did_sync = self.sync_note_to_graph(session, payload, article_id, chapter_name)
 
             except Exception as e:
                 print(f"  [ERROR] Failed processing {key}: {e}")
 
+            if did_sync:
+                synced_count += 1
+                if cooldown_seconds > 0 and idx < len(note_keys) - 1:
+                    print(f"  [⏳ Cool-off] Sleeping {cooldown_seconds:g}s before next note...")
+                    time.sleep(cooldown_seconds)
+
         print("\n" + "=" * 60)
-        print("GRAPH SYNCHRONIZATION FINISHED")
+        print(f"GRAPH SYNCHRONIZATION FINISHED (Synced {synced_count} new notes)")
         print("=" * 60)
 
 
 if __name__ == "__main__":
     syncer = DossierGraphSync()
-    # Production default: incremental sync
-    syncer.run_sync(reset_db=False)
+    # Production default: incremental sync with 10s cool-off between synced notes
+    syncer.run_sync(reset_db=False, cooldown_seconds=10.0)

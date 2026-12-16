@@ -4,6 +4,18 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 
+# --- Dialectic Sub-Schemas ---
+
+class DialecticPointOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    point_text: str = Field(..., description="Cleaned UPSC Mains argument point.")
+    references: List[str] = Field(
+        default_factory=list,
+        description="Extracted constitutional articles, statutes, reports, or cases.",
+    )
+
+
 # --- Granular Prelims Sub-Schemas ---
 
 class PrelimsStatementOut(BaseModel):
@@ -46,7 +58,7 @@ class MainsFrameworkOut(BaseModel):
 # --- Output Models ---
 
 class GraphEdgeOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, extra="allow")
 
     edge_id: UUID
     issue_slug: str
@@ -55,6 +67,8 @@ class GraphEdgeOut(BaseModel):
     event_date: date
     perspective_stance: str
     core_claim: str
+    thesis_points: List[DialecticPointOut] = Field(default_factory=list)
+    antithesis_points: List[DialecticPointOut] = Field(default_factory=list)
     legal_anchors: List[str]
     prelims_event_facts: Optional[PrelimsEventFactsOut] = None
     created_at: datetime
