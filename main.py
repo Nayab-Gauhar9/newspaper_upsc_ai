@@ -1,5 +1,6 @@
-import uvicorn
+from contextlib import asynccontextmanager
 import os
+import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -8,7 +9,10 @@ from src.api.articles import router as articles_router
 from src.api.pyqs import router as pyqs_router
 from src.api.daily_challenge import router as daily_challenge_router
 from src.api.qreport import router as qreport_router
-from src.api.daily_press import router as daily_press_router
+from src.api.daily_press import (
+    close_telegram_client,
+    router as daily_press_router,
+)
 from src.api.chat_agent import router as chat_agent_router
 from src.api.creport import router as reports_router
 from src.api.blueprint import router as blueprint_router
@@ -17,10 +21,18 @@ from src.api.payments import router as payments_router
 from src.api.campaign_tracker import router as tracker_router
 from src.api.entitlements import router as entitlements_router
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    yield
+    await close_telegram_client()
+
+
 app = FastAPI(
     title="UPSC Polity Living Dossiers API",
     description="Multi-source evolving current affairs graph backend for GS-II Mains",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # Enable CORS for FlutterFlow or frontend dashboards
@@ -49,6 +61,7 @@ app.include_router(social_router)
 app.include_router(payments_router)
 app.include_router(tracker_router)
 app.include_router(entitlements_router)
+
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():

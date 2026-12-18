@@ -313,4 +313,4 @@ class DailyPolityClassifier:
 
 if __name__ == "__main__":
     classifier = DailyPolityClassifier()
-    classifier.run_classifier(target_date="2026-12-16", limit=None, cooldown_seconds=10)
+    classifier.run_classifier(target_date="2026-12-18", limit=None, cooldown_seconds=10)
