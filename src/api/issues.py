@@ -58,6 +58,7 @@ def purge_cloudflare_dossier_edge(issue_slug: str):
             f"https://politymentor.com/api/issues/{issue_slug}/timeline",
             "https://politymentor.com/api/issues/updated-today?limit=10",
             "https://politymentor.com/api/issues/chapters/summary",
+            "https://politymentor.com/api/issues/2026/months",
         ]
     }
 
@@ -83,10 +84,19 @@ def invalidate_dossier_cache(issue_slug: str, r_cache):
         try:
             r_cache.delete(*keys_to_purge)
 
-            # Evict chapter groupings
+            # Evict chapter groupings (including y/m variants)
             cursor = 0
             while True:
                 cursor, keys = r_cache.scan(cursor=cursor, match="dossiers:by-chapter:*", count=50)
+                if keys:
+                    r_cache.delete(*keys)
+                if cursor == 0:
+                    break
+
+            # Evict 2026 month summaries
+            cursor = 0
+            while True:
+                cursor, keys = r_cache.scan(cursor=cursor, match="dossiers:2026:months:*", count=50)
                 if keys:
                     r_cache.delete(*keys)
                 if cursor == 0:
@@ -393,20 +403,98 @@ def get_dossiers_updated_today(
 
 
 # ─────────────────────────────────────────────────────────────
-# 2. BY-CHAPTER ENDPOINT (SUPPORTS 'today', 'active', 'closed')
+# 1B. 2026 MONTH-WISE SUMMARY ENDPOINT (OCT–DEC 2026 ONLY)
+# ─────────────────────────────────────────────────────────────
+@router.get("/2026/months", summary="Get dossier counts for Oct–Dec 2026 (IST)")
+def get_2026_months_summary(
+    response: Response,
+    status_filter: Optional[str] = Query(None, description="Optional status filter: active, closed, all"),
+    include_empty: bool = Query(False, description="Set true to include Oct–Dec months with 0 dossiers"),
+    db: Session = Depends(get_db),
+    r_cache=Depends(get_redis_cache),
+):
+    normalized_status = (status_filter or "all").strip().lower()
+    cache_key = f"dossiers:2026:months:{normalized_status}:empty={int(include_empty)}"
+
+    if r_cache:
+        try:
+            cached = r_cache.get(cache_key)
+            if cached:
+                response.headers["Cache-Control"] = "public, max-age=300, s-maxage=1800, stale-while-revalidate=120"
+                response.headers["X-Cache"] = "HIT"
+                return json.loads(cached)
+        except Exception as e:
+            print(f"[!] Redis read error for {cache_key}: {e}")
+
+    start_2026_utc = datetime(2026, 10, 1, 0, 0, 0, tzinfo=IST).astimezone(UTC)
+    end_2026_utc = datetime(2026, 12, 31, 23, 59, 59, 999999, tzinfo=IST).astimezone(UTC)
+
+    stmt = select(IssueDossierModel.last_updated_at).where(
+        IssueDossierModel.last_updated_at.isnot(None),
+        IssueDossierModel.last_updated_at >= start_2026_utc,
+        IssueDossierModel.last_updated_at <= end_2026_utc,
+    )
+
+    if normalized_status != "all":
+        if normalized_status in ["closed", "settled", "resolved"]:
+            stmt = stmt.where(IssueDossierModel.status.in_(["closed", "settled", "resolved"]))
+        else:
+            stmt = stmt.where(IssueDossierModel.status == normalized_status)
+
+    timestamps = db.scalars(stmt).all()
+    month_counts = {m: 0 for m in range(10, 13)}
+    for ts in timestamps:
+        ist_dt = ts.astimezone(IST) if ts.tzinfo else ts.replace(tzinfo=UTC).astimezone(IST)
+        if ist_dt.year == 2026 and ist_dt.month in month_counts:
+            month_counts[ist_dt.month] += 1
+
+    month_names = {
+        10: "October",
+        11: "November",
+        12: "December",
+    }
+    payload = [
+        {
+            "year": 2026,
+            "month": m,
+            "label": month_names[m],
+            "short_label": month_names[m][:3],
+            "total_dossiers": month_counts[m],
+        }
+        for m in range(10, 13)
+        if include_empty or month_counts[m] > 0
+    ]
+
+    if r_cache:
+        try:
+            r_cache.setex(cache_key, CACHE_TTL_2_HOURS, json.dumps(payload))
+        except Exception as e:
+            print(f"[!] Redis write error for {cache_key}: {e}")
+
+    response.headers["Cache-Control"] = "public, max-age=300, s-maxage=1800, stale-while-revalidate=120"
+    response.headers["X-Cache"] = "MISS"
+    return payload
+
+
+# ─────────────────────────────────────────────────────────────
+# 2. BY-CHAPTER ENDPOINT (SUPPORTS 'today', 'week', 'active', 'closed', year/month)
 # ─────────────────────────────────────────────────────────────
 @router.get("/by-chapter", response_model=List[ChapterDossierGroup])
 def get_dossiers_grouped_by_chapter(
     response: Response,
     status_filter: Optional[str] = Query(
-        None, description="Filter by status: 'today', 'active', 'closed', 'settled', 'resolved', or None for all"
+        None, description="Filter by status: 'today', 'week', 'active', 'closed', 'settled', 'resolved', or None for all"
     ),
+    year: Optional[int] = Query(None, ge=2000, le=2100, description="Optional IST year filter (e.g. 2026)"),
+    month: Optional[int] = Query(None, ge=1, le=12, description="Optional IST month filter (1-12)"),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
     start_time = time.perf_counter()
     normalized_status = (status_filter or "all").strip().lower()
-    cache_key = f"dossiers:by-chapter:{normalized_status}"
+    year_key = str(year) if year is not None else "all"
+    month_key = str(month) if month is not None else "all"
+    cache_key = f"dossiers:by-chapter:{normalized_status}:y={year_key}:m={month_key}"
     ttl = CACHE_TTL_TODAY if normalized_status == "today" else CACHE_TTL_2_HOURS
 
     if r_cache:
@@ -422,6 +510,24 @@ def get_dossiers_grouped_by_chapter(
             print(f"[!] Redis read error for {cache_key}: {e}")
 
     stmt = select(IssueDossierModel)
+
+    if year is not None and month is not None:
+        start_ist = datetime(year, month, 1, 0, 0, 0, tzinfo=IST)
+        if month == 12:
+            end_ist = datetime(year + 1, 1, 1, 0, 0, 0, tzinfo=IST) - timedelta(microseconds=1)
+        else:
+            end_ist = datetime(year, month + 1, 1, 0, 0, 0, tzinfo=IST) - timedelta(microseconds=1)
+        stmt = stmt.where(
+            IssueDossierModel.last_updated_at >= start_ist.astimezone(UTC),
+            IssueDossierModel.last_updated_at <= end_ist.astimezone(UTC),
+        )
+    elif year is not None:
+        start_ist = datetime(year, 1, 1, 0, 0, 0, tzinfo=IST)
+        end_ist = datetime(year, 12, 31, 23, 59, 59, 999999, tzinfo=IST)
+        stmt = stmt.where(
+            IssueDossierModel.last_updated_at >= start_ist.astimezone(UTC),
+            IssueDossierModel.last_updated_at <= end_ist.astimezone(UTC),
+        )
 
     if normalized_status == "today":
         start_utc, end_utc = get_ist_today_utc_bounds()
@@ -671,7 +777,7 @@ def get_chapters_summary(
         except Exception:
             pass
 
-    response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=300"
+    response.headers["Cache-Control"] = "public, max-age=300, s-maxage=86400, stale-while-revalidate=300"
     response.headers["X-Cache"] = "MISS"
     return payload
 

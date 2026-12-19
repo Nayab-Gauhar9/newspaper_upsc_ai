@@ -668,4 +668,4 @@ class DailyPolitySynthesizer:
 
 if __name__ == "__main__":
     synthesizer = DailyPolitySynthesizer()
-    synthesizer.run_synthesis(target_date="2026-12-18", limit=None, cooldown_seconds=4)
+    synthesizer.run_synthesis(target_date="2026-12-19", limit=None, cooldown_seconds=4)
