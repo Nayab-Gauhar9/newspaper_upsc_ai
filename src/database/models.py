@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, date
-from sqlalchemy import Boolean, Index
+from sqlalchemy import Boolean, Index, Numeric
 from sqlalchemy import DateTime, Integer, String, Text, UUID, ForeignKey, UniqueConstraint, func, Date
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
@@ -1071,4 +1071,92 @@ class PaymentTransaction(Base):
 
     user: Mapped["User"] = relationship(
         back_populates="payments",
+    )
+
+
+class DossierHotScoreModel(Base):
+    """Precomputed UPSC Prelims hot-topic ranking and AI badge cache for dossiers."""
+    __tablename__ = "dossier_hot_scores"
+
+    issue_slug: Mapped[str] = mapped_column(
+        String(120),
+        ForeignKey("issue_dossiers.issue_slug", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+    hot_score: Mapped[float] = mapped_column(
+        Numeric(5, 2),
+        nullable=False,
+        index=True,
+    )
+
+    is_hot: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+        index=True,
+    )
+
+    hot_reason: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    signals_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default="{}",
+        nullable=True,
+    )
+
+    model_version: Mapped[str] = mapped_column(
+        String(64),
+        default="v1-hybrid-ist",
+        nullable=False,
+    )
+
+    scored_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+        index=True,
+    )
+
+    dossier: Mapped["IssueDossierModel"] = relationship()
+
+    __table_args__ = (
+        Index("idx_dossier_hot_scores_hot_rank", "is_hot", "hot_score"),
+    )
+
+class PrelimsGuessPickModel(Base):
+    """Curated, month-bucketed UPSC Prelims probable guess picks with audit lock."""
+    __tablename__ = "prelims_guess_picks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    cohort_year: Mapped[int] = mapped_column(Integer, default=2027, nullable=False)
+    month_bucket: Mapped[str] = mapped_column(String(7), nullable=False)
+    slot_rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    issue_slug: Mapped[str] = mapped_column(
+        String(120),
+        ForeignKey("issue_dossiers.issue_slug", ondelete="CASCADE"),
+        nullable=False,
+    )
+    prelims_fit_score: Mapped[float] = mapped_column(Numeric(5, 2), nullable=False)
+    guess_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    likely_trap_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="draft", nullable=False)
+    snapshot_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    dossier: Mapped["IssueDossierModel"] = relationship()
+
+    __table_args__ = (
+        UniqueConstraint("cohort_year", "month_bucket", "issue_slug", name="uq_guess_cohort_month_slug"),
+        UniqueConstraint("cohort_year", "month_bucket", "slot_rank", name="uq_guess_cohort_month_rank"),
+        Index("idx_prelims_guesses_cohort_month", "cohort_year", "month_bucket", "status"),
     )

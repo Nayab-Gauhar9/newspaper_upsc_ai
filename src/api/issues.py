@@ -14,7 +14,7 @@ from sqlalchemy import select, or_, desc, func
 from sqlalchemy.orm import Session, selectinload
 
 from src.database.session import SessionLocal, get_db
-from src.database.models import IssueDossierModel, IssueGraphEdgeModel
+from src.database.models import DossierHotScoreModel, IssueDossierModel, IssueGraphEdgeModel
 from src.schema.issues import (
     IssueDossierSummaryOut,
     IssueDossierDetailOut,
@@ -39,6 +39,41 @@ CLOUDFLARE_ZONE_ID = os.getenv("CLOUDFLARE_ZONE_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 
 
+def _empty_or_null_to_none(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in ("null", "none", "undefined", "nan"):
+            return None
+        return cleaned
+    return str(value).strip() or None
+
+
+def _parse_bounded_int(
+    value: Optional[str],
+    field_name: str,
+    min_val: int,
+    max_val: int,
+) -> Optional[int]:
+    cleaned = _empty_or_null_to_none(value)
+    if cleaned is None:
+        return None
+    try:
+        parsed = int(cleaned)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid {field_name}: expected an integer.",
+        )
+    if parsed < min_val or parsed > max_val:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid {field_name}: must be between {min_val} and {max_val}.",
+        )
+    return parsed
+
+
 # ─────────────────────────────────────────────────────────────
 # Cache Invalidation Helpers
 # ─────────────────────────────────────────────────────────────
@@ -59,6 +94,7 @@ def purge_cloudflare_dossier_edge(issue_slug: str):
             "https://politymentor.com/api/issues/updated-today?limit=10",
             "https://politymentor.com/api/issues/chapters/summary",
             "https://politymentor.com/api/issues/2026/months",
+            "https://politymentor.com/api/issues/hot-topics?limit=50",
         ]
     }
 
@@ -84,32 +120,19 @@ def invalidate_dossier_cache(issue_slug: str, r_cache):
         try:
             r_cache.delete(*keys_to_purge)
 
-            # Evict chapter groupings (including y/m variants)
-            cursor = 0
-            while True:
-                cursor, keys = r_cache.scan(cursor=cursor, match="dossiers:by-chapter:*", count=50)
-                if keys:
-                    r_cache.delete(*keys)
-                if cursor == 0:
-                    break
-
-            # Evict 2026 month summaries
-            cursor = 0
-            while True:
-                cursor, keys = r_cache.scan(cursor=cursor, match="dossiers:2026:months:*", count=50)
-                if keys:
-                    r_cache.delete(*keys)
-                if cursor == 0:
-                    break
-
-            # Evict top lists
-            cursor = 0
-            while True:
-                cursor, keys = r_cache.scan(cursor=cursor, match="dossiers:list:*", count=50)
-                if keys:
-                    r_cache.delete(*keys)
-                if cursor == 0:
-                    break
+            for pattern in (
+                "dossiers:by-chapter:*",
+                "dossiers:2026:months:*",
+                "dossiers:list:*",
+                "dossiers:hot:*",
+            ):
+                cursor = 0
+                while True:
+                    cursor, keys = r_cache.scan(cursor=cursor, match=pattern, count=50)
+                    if keys:
+                        r_cache.delete(*keys)
+                    if cursor == 0:
+                        break
 
             print(f"[*] Successfully evicted Redis cache for dossier: {normalized_slug}")
         except Exception as e:
@@ -288,7 +311,10 @@ def _serialize_edge_item(edge: IssueGraphEdgeModel) -> Dict[str, Any]:
     return base
 
 
-def _serialize_dossier_item(d: IssueDossierModel) -> dict:
+def _serialize_dossier_item(
+    d: IssueDossierModel,
+    hot_row: Optional[DossierHotScoreModel] = None,
+) -> dict:
     """Safely extracts model fields and nested JSON structures matching Neon schema."""
     mains_data = d.mains_framework or {}
     mains_hook = (
@@ -314,7 +340,7 @@ def _serialize_dossier_item(d: IssueDossierModel) -> dict:
     else:
         articles = []
 
-    return {
+    item = {
         "issue_id": str(d.issue_id),
         "issue_slug": d.issue_slug,
         "title": d.title,
@@ -327,6 +353,51 @@ def _serialize_dossier_item(d: IssueDossierModel) -> dict:
             d.last_updated_at.isoformat() if d.last_updated_at else None
         ),
     }
+
+    if hot_row is not None:
+        signals = hot_row.signals_json or {}
+        fortnight = signals.get("fortnight") or {}
+        item["hot_score"] = float(hot_row.hot_score) if hot_row.hot_score is not None else None
+        item["is_hot"] = bool(hot_row.is_hot)
+        item["hot_reason"] = hot_row.hot_reason
+        item["period_key"] = fortnight.get("period_key")
+
+    return item
+
+
+def _serialize_hot_topic_item(
+    score_row: DossierHotScoreModel,
+    dossier: Optional[IssueDossierModel] = None,
+) -> Dict[str, Any]:
+    signals = score_row.signals_json or {}
+    fortnight = signals.get("fortnight") or {}
+    breakdown = signals.get("breakdown") or {}
+
+    item: Dict[str, Any] = {
+        "issue_slug": score_row.issue_slug,
+        "hot_score": float(score_row.hot_score) if score_row.hot_score is not None else 0.0,
+        "is_hot": bool(score_row.is_hot),
+        "hot_reason": score_row.hot_reason,
+        "model_version": score_row.model_version,
+        "scored_at": score_row.scored_at.isoformat() if score_row.scored_at else None,
+        "period_key": fortnight.get("period_key"),
+        "rank": fortnight.get("rank"),
+        "is_foreign_policy": bool(signals.get("is_foreign_policy", False)),
+        "edge_count": signals.get("edge_count", 0),
+        "prelims_statement_count": signals.get("prelims_statement_count", 0),
+        "days_since_update": signals.get("days_since_update"),
+        "score_breakdown": breakdown,
+    }
+
+    if dossier is not None:
+        item.update(_serialize_dossier_item(dossier, score_row))
+        item["chapter_name"] = dossier.chapter_name or "General Constitutional Issues"
+    else:
+        item["title"] = score_row.issue_slug
+        item["chapter_name"] = "General Constitutional Issues"
+        item["status"] = "active"
+
+    return item
 
 
 # ─────────────────────────────────────────────────────────────
@@ -413,7 +484,7 @@ def get_2026_months_summary(
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
-    normalized_status = (status_filter or "all").strip().lower()
+    normalized_status = (_empty_or_null_to_none(status_filter) or "all").lower()
     cache_key = f"dossiers:2026:months:{normalized_status}:empty={int(include_empty)}"
 
     if r_cache:
@@ -477,23 +548,139 @@ def get_2026_months_summary(
 
 
 # ─────────────────────────────────────────────────────────────
-# 2. BY-CHAPTER ENDPOINT (SUPPORTS 'today', 'week', 'active', 'closed', year/month)
+# 1C. CURATED HOT TOPICS ENDPOINT (dossier_hot_scores)
+# ─────────────────────────────────────────────────────────────
+@router.get("/hot-topics", summary="List curated UPSC hot topics from dossier_hot_scores")
+def get_hot_topics(
+    response: Response,
+    period_key: Optional[str] = Query(None, description="Fortnight IST key, e.g. 2026-12-P2"),
+    chapter_name: Optional[str] = Query(None, description="Optional chapter filter"),
+    min_score: float = Query(0.0, ge=0.0, le=100.0),
+    include_foreign_policy: bool = Query(True),
+    include_dossiers: bool = Query(True, description="Attach dossier title/summary/articles"),
+    limit: int = Query(50, ge=1, le=250),
+    offset: int = Query(0, ge=0),
+    refresh: bool = Query(False),
+    db: Session = Depends(get_db),
+    r_cache=Depends(get_redis_cache),
+):
+    start_time = time.perf_counter()
+    cleaned_period = _empty_or_null_to_none(period_key)
+    cleaned_chapter = _empty_or_null_to_none(chapter_name)
+    norm_period = cleaned_period or "all"
+    norm_chap = (cleaned_chapter or "all").lower()
+    cache_key = (
+        f"dossiers:hot:p={norm_period}:c={norm_chap}:min={min_score}:"
+        f"fp={int(include_foreign_policy)}:d={int(include_dossiers)}:o={offset}:l={limit}"
+    )
+
+    if not refresh and r_cache:
+        try:
+            cached = r_cache.get(cache_key)
+            if cached:
+                duration_ms = (time.perf_counter() - start_time) * 1000
+                response.headers["Cache-Control"] = "public, max-age=300, s-maxage=1800, stale-while-revalidate=120"
+                response.headers["X-Cache"] = "HIT"
+                response.headers["X-Response-Time"] = f"{duration_ms:.2f}ms"
+                return json.loads(cached)
+        except Exception as e:
+            print(f"[!] Redis read error for {cache_key}: {e}")
+
+    stmt = (
+        select(DossierHotScoreModel, IssueDossierModel)
+        .join(IssueDossierModel, IssueDossierModel.issue_slug == DossierHotScoreModel.issue_slug)
+        .where(
+            DossierHotScoreModel.is_hot.is_(True),
+            DossierHotScoreModel.hot_score >= min_score,
+        )
+    )
+
+    if cleaned_period:
+        stmt = stmt.where(
+            DossierHotScoreModel.signals_json["fortnight"]["period_key"].as_string() == cleaned_period
+        )
+
+    if cleaned_chapter:
+        stmt = stmt.where(IssueDossierModel.chapter_name.ilike(f"%{cleaned_chapter}%"))
+
+    if not include_foreign_policy:
+        stmt = stmt.where(
+            or_(
+                DossierHotScoreModel.signals_json["is_foreign_policy"].as_string().is_(None),
+                DossierHotScoreModel.signals_json["is_foreign_policy"].as_string() != "true",
+            )
+        )
+
+    total_matching = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+
+    rows = db.execute(
+        stmt.order_by(
+            desc(DossierHotScoreModel.hot_score),
+            desc(IssueDossierModel.last_updated_at),
+        )
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    items = [
+        _serialize_hot_topic_item(score_row, dossier if include_dossiers else None)
+        for score_row, dossier in rows
+    ]
+
+    available_periods = [
+        p
+        for p in db.scalars(
+            select(DossierHotScoreModel.signals_json["fortnight"]["period_key"].as_string())
+            .where(DossierHotScoreModel.is_hot.is_(True))
+            .distinct()
+        ).all()
+        if p
+    ]
+
+    payload = {
+        "total": total_matching,
+        "offset": offset,
+        "limit": limit,
+        "active_period_key": cleaned_period,
+        "available_periods": sorted(available_periods, reverse=True),
+        "items": items,
+    }
+
+    if r_cache:
+        try:
+            r_cache.setex(cache_key, CACHE_TTL_2_HOURS, json.dumps(payload))
+        except Exception as e:
+            print(f"[!] Redis write error for {cache_key}: {e}")
+
+    duration_ms = (time.perf_counter() - start_time) * 1000
+    response.headers["Cache-Control"] = "public, max-age=300, s-maxage=1800, stale-while-revalidate=120"
+    response.headers["X-Cache"] = "MISS"
+    response.headers["X-Response-Time"] = f"{duration_ms:.2f}ms"
+    return payload
+
+
+# ─────────────────────────────────────────────────────────────
+# 2. BY-CHAPTER ENDPOINT (SUPPORTS 'hot', 'today', 'week', 'active', 'closed', year/month)
 # ─────────────────────────────────────────────────────────────
 @router.get("/by-chapter", response_model=List[ChapterDossierGroup])
 def get_dossiers_grouped_by_chapter(
     response: Response,
     status_filter: Optional[str] = Query(
-        None, description="Filter by status: 'today', 'week', 'active', 'closed', 'settled', 'resolved', or None for all"
+        None, description="Filter by status: 'hot', 'today', 'week', 'active', 'closed', 'settled', 'resolved', or None for all"
     ),
-    year: Optional[int] = Query(None, ge=2000, le=2100, description="Optional IST year filter (e.g. 2026)"),
-    month: Optional[int] = Query(None, ge=1, le=12, description="Optional IST month filter (1-12)"),
+    year: Optional[str] = Query(None, description="Optional IST year filter (e.g. 2026)"),
+    month: Optional[str] = Query(None, description="Optional IST month filter (1-12)"),
     db: Session = Depends(get_db),
     r_cache=Depends(get_redis_cache),
 ):
     start_time = time.perf_counter()
-    normalized_status = (status_filter or "all").strip().lower()
-    year_key = str(year) if year is not None else "all"
-    month_key = str(month) if month is not None else "all"
+    parsed_year = _parse_bounded_int(year, "year", 2000, 2100)
+    parsed_month = _parse_bounded_int(month, "month", 1, 12)
+
+    cleaned_status = _empty_or_null_to_none(status_filter)
+    normalized_status = (cleaned_status or "all").lower()
+    year_key = str(parsed_year) if parsed_year is not None else "all"
+    month_key = str(parsed_month) if parsed_month is not None else "all"
     cache_key = f"dossiers:by-chapter:{normalized_status}:y={year_key}:m={month_key}"
     ttl = CACHE_TTL_TODAY if normalized_status == "today" else CACHE_TTL_2_HOURS
 
@@ -509,49 +696,71 @@ def get_dossiers_grouped_by_chapter(
         except Exception as e:
             print(f"[!] Redis read error for {cache_key}: {e}")
 
-    stmt = select(IssueDossierModel)
+    conditions = []
 
-    if year is not None and month is not None:
-        start_ist = datetime(year, month, 1, 0, 0, 0, tzinfo=IST)
-        if month == 12:
-            end_ist = datetime(year + 1, 1, 1, 0, 0, 0, tzinfo=IST) - timedelta(microseconds=1)
+    if parsed_year is not None and parsed_month is not None:
+        start_ist = datetime(parsed_year, parsed_month, 1, 0, 0, 0, tzinfo=IST)
+        if parsed_month == 12:
+            end_ist = datetime(parsed_year + 1, 1, 1, 0, 0, 0, tzinfo=IST) - timedelta(microseconds=1)
         else:
-            end_ist = datetime(year, month + 1, 1, 0, 0, 0, tzinfo=IST) - timedelta(microseconds=1)
-        stmt = stmt.where(
+            end_ist = datetime(parsed_year, parsed_month + 1, 1, 0, 0, 0, tzinfo=IST) - timedelta(microseconds=1)
+        conditions.extend([
             IssueDossierModel.last_updated_at >= start_ist.astimezone(UTC),
             IssueDossierModel.last_updated_at <= end_ist.astimezone(UTC),
-        )
-    elif year is not None:
-        start_ist = datetime(year, 1, 1, 0, 0, 0, tzinfo=IST)
-        end_ist = datetime(year, 12, 31, 23, 59, 59, 999999, tzinfo=IST)
-        stmt = stmt.where(
+        ])
+    elif parsed_year is not None:
+        start_ist = datetime(parsed_year, 1, 1, 0, 0, 0, tzinfo=IST)
+        end_ist = datetime(parsed_year, 12, 31, 23, 59, 59, 999999, tzinfo=IST)
+        conditions.extend([
             IssueDossierModel.last_updated_at >= start_ist.astimezone(UTC),
             IssueDossierModel.last_updated_at <= end_ist.astimezone(UTC),
-        )
+        ])
 
-    if normalized_status == "today":
-        start_utc, end_utc = get_ist_today_utc_bounds()
-        stmt = stmt.where(
-            IssueDossierModel.last_updated_at >= start_utc,
-            IssueDossierModel.last_updated_at <= end_utc,
-        )
-    elif normalized_status in ["week", "last_7_days", "weekly"]:
-        now_utc = datetime.now(UTC)
-        seven_days_ago_utc = now_utc - timedelta(days=7)
-        stmt = stmt.where(IssueDossierModel.last_updated_at >= seven_days_ago_utc)
-    elif normalized_status != "all":
-        if normalized_status in ["closed", "settled", "resolved"]:
-            stmt = stmt.where(
-                IssueDossierModel.status.in_(["closed", "settled", "resolved"])
+    hot_scores_by_slug: Dict[str, DossierHotScoreModel] = {}
+    if normalized_status == "hot":
+        conditions.append(DossierHotScoreModel.is_hot.is_(True))
+        rows = db.execute(
+            select(IssueDossierModel, DossierHotScoreModel)
+            .join(
+                DossierHotScoreModel,
+                DossierHotScoreModel.issue_slug == IssueDossierModel.issue_slug,
             )
-        else:
-            stmt = stmt.where(IssueDossierModel.status == normalized_status)
+            .where(*conditions)
+            .order_by(
+                IssueDossierModel.chapter_name.asc(),
+                desc(DossierHotScoreModel.hot_score),
+                desc(IssueDossierModel.last_updated_at),
+            )
+        ).all()
+        dossiers = [d for d, _ in rows]
+        hot_scores_by_slug = {h.issue_slug: h for _, h in rows}
+    else:
+        if normalized_status == "today":
+            start_utc, end_utc = get_ist_today_utc_bounds()
+            conditions.extend([
+                IssueDossierModel.last_updated_at >= start_utc,
+                IssueDossierModel.last_updated_at <= end_utc,
+            ])
+        elif normalized_status in ["week", "last_7_days", "weekly"]:
+            now_utc = datetime.now(UTC)
+            seven_days_ago_utc = now_utc - timedelta(days=7)
+            conditions.append(IssueDossierModel.last_updated_at >= seven_days_ago_utc)
+        elif normalized_status != "all":
+            if normalized_status in ["closed", "settled", "resolved"]:
+                conditions.append(
+                    IssueDossierModel.status.in_(["closed", "settled", "resolved"])
+                )
+            else:
+                conditions.append(IssueDossierModel.status == normalized_status)
 
-    stmt = stmt.order_by(
-        IssueDossierModel.chapter_name.asc(),
-        IssueDossierModel.last_updated_at.desc(),
-    )
-    dossiers = db.scalars(stmt).all()
+        stmt = select(IssueDossierModel)
+        if conditions:
+            stmt = stmt.where(*conditions)
+        stmt = stmt.order_by(
+            IssueDossierModel.chapter_name.asc(),
+            IssueDossierModel.last_updated_at.desc(),
+        )
+        dossiers = db.scalars(stmt).all()
 
     if not dossiers:
         duration_ms = (time.perf_counter() - start_time) * 1000
@@ -562,7 +771,9 @@ def get_dossiers_grouped_by_chapter(
     grouped_data = defaultdict(list)
     for d in dossiers:
         chapter = d.chapter_name or "General Constitutional Issues"
-        grouped_data[chapter].append(_serialize_dossier_item(d))
+        grouped_data[chapter].append(
+            _serialize_dossier_item(d, hot_scores_by_slug.get(d.issue_slug))
+        )
 
     response_payload = [
         {
@@ -615,9 +826,12 @@ def list_dossiers(
     r_cache=Depends(get_redis_cache),
 ):
     """Returns a list of living topic dossiers ordered by latest update."""
-    cache_key = f"dossiers:list:chap={chapter_name or 'all'}:stat={status_filter or 'all'}:skip={skip}:lim={limit}"
+    cleaned_chapter = _empty_or_null_to_none(chapter_name)
+    cleaned_status = _empty_or_null_to_none(status_filter)
+    cleaned_search = _empty_or_null_to_none(search)
+    cache_key = f"dossiers:list:chap={cleaned_chapter or 'all'}:stat={cleaned_status or 'all'}:skip={skip}:lim={limit}"
 
-    if not search and r_cache:
+    if not cleaned_search and r_cache:
         try:
             cached = r_cache.get(cache_key)
             if cached:
@@ -629,14 +843,14 @@ def list_dossiers(
 
     stmt = select(IssueDossierModel)
 
-    if chapter_name:
-        stmt = stmt.where(IssueDossierModel.chapter_name.ilike(f"%{chapter_name.strip()}%"))
+    if cleaned_chapter:
+        stmt = stmt.where(IssueDossierModel.chapter_name.ilike(f"%{cleaned_chapter}%"))
 
-    if status_filter:
-        stmt = stmt.where(IssueDossierModel.status == status_filter.strip().lower())
+    if cleaned_status:
+        stmt = stmt.where(IssueDossierModel.status == cleaned_status.lower())
 
-    if search:
-        term = f"%{search.strip()}%"
+    if cleaned_search:
+        term = f"%{cleaned_search}%"
         stmt = stmt.where(
             or_(
                 IssueDossierModel.title.ilike(term),
@@ -650,7 +864,7 @@ def list_dossiers(
 
     serialized = [IssueDossierSummaryOut.model_validate(i).model_dump(mode="json") for i in items]
 
-    if not search and r_cache:
+    if not cleaned_search and r_cache:
         try:
             r_cache.setex(cache_key, CACHE_TTL_2_HOURS, json.dumps(serialized))
         except Exception:
@@ -674,7 +888,8 @@ def get_prelims_drills(
     r_cache=Depends(get_redis_cache),
 ):
     """Flattens recent edge prelims_statements into an interactive drill feed."""
-    cache_key = f"dossiers:drills:lim={limit}:chap={chapter_name or 'all'}"
+    cleaned_chapter = _empty_or_null_to_none(chapter_name)
+    cache_key = f"dossiers:drills:lim={limit}:chap={cleaned_chapter or 'all'}"
     if r_cache:
         try:
             cached = r_cache.get(cache_key)
@@ -692,8 +907,8 @@ def get_prelims_drills(
         .order_by(desc(IssueGraphEdgeModel.event_date), desc(IssueGraphEdgeModel.created_at))
     )
 
-    if chapter_name:
-        stmt = stmt.where(IssueDossierModel.chapter_name.ilike(f"%{chapter_name.strip()}%"))
+    if cleaned_chapter:
+        stmt = stmt.where(IssueDossierModel.chapter_name.ilike(f"%{cleaned_chapter}%"))
 
     results = db.execute(stmt.limit(limit * 2)).all()
 
