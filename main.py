@@ -20,6 +20,9 @@ from src.api.social_cockpit import router as social_router
 from src.api.payments import router as payments_router
 from src.api.campaign_tracker import router as tracker_router
 from src.api.entitlements import router as entitlements_router
+from src.api.prelims_guess import public_router as prelims_guess_public_router
+from src.api.prelims_guess import admin_router as prelims_guess_admin_router
+
 
 
 @asynccontextmanager
@@ -61,7 +64,8 @@ app.include_router(social_router)
 app.include_router(payments_router)
 app.include_router(tracker_router)
 app.include_router(entitlements_router)
-
+app.include_router(prelims_guess_public_router)
+app.include_router(prelims_guess_admin_router)
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
