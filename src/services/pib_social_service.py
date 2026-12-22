@@ -94,6 +94,41 @@ def clean_linkage_title(raw_link: str) -> tuple[str, str]:
     return title, desc
 
 
+def extract_quote_or_observation(note_data: dict, fallback_observation: str) -> tuple[str, str, str]:
+    """
+    Returns (quote, speaker, observation).
+    Only populates quote/speaker if a legitimate quote is present in note_data;
+    otherwise leaves quote/speaker empty and returns a grounded observation.
+    """
+    raw_quote = (
+        note_data.get("quote")
+        or note_data.get("cad_quote")
+        or note_data.get("constitutional_quote")
+        or ""
+    )
+    raw_speaker = (
+        note_data.get("speaker")
+        or note_data.get("cad_speaker")
+        or note_data.get("quoted_by")
+        or ""
+    )
+    raw_obs = (
+        note_data.get("observation")
+        or note_data.get("key_observation")
+        or fallback_observation
+    )
+
+    quote = clean_unicode_for_pillow(raw_quote).strip('"')
+    speaker = clean_unicode_for_pillow(raw_speaker)
+    observation = clean_unicode_for_pillow(raw_obs)
+
+    # Require both non-empty quote and non-empty speaker to treat as a quote
+    if quote and speaker:
+        return quote, speaker, observation
+
+    return "", "", observation
+
+
 def build_slides_from_pib_note(
     note_data: dict, topic_label: str = "Constitutional Milestone"
 ) -> dict:
@@ -109,10 +144,12 @@ def build_slides_from_pib_note(
 
     summary_raw = clean_unicode_for_pillow(note_data.get("summary", ""))
 
-    clean_summary_for_split = re.sub(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.\s*", r"\1 ", summary_raw)
+    clean_summary_for_split = re.sub(
+        r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.\s*", r"\1 ", summary_raw
+    )
     sentences = re.split(r"(?<=[a-zA-Z0-9\)])[.!?]\s+", clean_summary_for_split)
-    
-    if sentences:
+
+    if sentences and sentences[0].strip():
         core_hook = sentences[0].strip()
         if not core_hook.endswith((".", "!", "?")):
             core_hook += "."
@@ -131,11 +168,11 @@ def build_slides_from_pib_note(
         if not title:
             continue
         filtered_linkages.append({"title": title, "desc": desc})
-        
+
         if len(structured_chips) < 3:
             structured_chips.append({
                 "article": title,
-                "tagline": desc if desc else "Constitutional & Statutory Anchor"
+                "tagline": desc if desc else "Constitutional & Statutory Anchor",
             })
 
     slide_1 = {
@@ -149,9 +186,13 @@ def build_slides_from_pib_note(
     }
 
     # -------------------------------------------------------------------------
-    # 2. Slide 2 (Full Summary & Strategic UPSC Value Analysis)
+    # 2. Slide 2 (Full Summary, Optional Verified Quote, or Observation)
     # -------------------------------------------------------------------------
     why_matters = clean_unicode_for_pillow(note_data.get("why_it_matters", ""))
+    quote, speaker, observation = extract_quote_or_observation(
+        note_data,
+        fallback_observation=why_matters or summary_raw,
+    )
 
     slide_2 = {
         "slide_num": "2 / 6",
@@ -160,6 +201,9 @@ def build_slides_from_pib_note(
         "subheadline": "GS-II Syllabus & Doctrinal Value",
         "full_summary": summary_raw,
         "analytical_insight": why_matters,
+        "observation": observation,
+        "quote": quote,
+        "speaker": speaker,
         "points": [],
     }
 
@@ -179,7 +223,7 @@ def build_slides_from_pib_note(
                 title_part = parts[0].strip(" '\"")
                 desc_part = parts[1].strip(" '\"")
                 break
-        
+
         if not title_part:
             title_part = f"Directive #{idx}"
 
@@ -212,7 +256,7 @@ def build_slides_from_pib_note(
     # -------------------------------------------------------------------------
     practice_points = note_data.get("prelims_practice_points", [])
     rows = []
-    
+
     for idx, pt in enumerate(practice_points[:2], 1):
         if not isinstance(pt, dict):
             continue
@@ -223,7 +267,6 @@ def build_slides_from_pib_note(
         trap_val = clean_unicode_for_pillow(pt.get("trap", ""))
         is_correct = pt.get("is_correct")
 
-        # Establish authentic Rule
         if rule_val:
             rule_text = rule_val
         elif is_correct is True and stmt_val:
@@ -233,7 +276,6 @@ def build_slides_from_pib_note(
         else:
             rule_text = stmt_val
 
-        # Establish authentic Trap
         if trap_val:
             trap_text = trap_val
         elif is_correct is False and stmt_val and stmt_val != rule_text:
@@ -241,7 +283,6 @@ def build_slides_from_pib_note(
         else:
             trap_text = f"Assuming provision is absolute or operates without statutory conditions: {stmt_val or rule_text}"
 
-        # Deduplication Guard: Never allow Rule and Trap to be identical
         if rule_text.strip().lower() == trap_text.strip().lower():
             if expl_val and expl_val.strip().lower() != rule_text.strip().lower():
                 rule_text = expl_val
