@@ -41,9 +41,9 @@ storage = NewspaperStorage()
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 GEMINI_MODELS = [
-    os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-    "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+    "gemini-helium",
+    "gemini-3.6-flash",
 ]
 DECISION_MODEL = os.getenv("GEMINI_DECISION_MODEL", "gemini-decision-2")
 ROUTER_CACHE_TTL = 86400  # 24h
