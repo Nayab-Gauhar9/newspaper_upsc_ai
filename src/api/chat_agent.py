@@ -3,7 +3,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 import os
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from openai import OpenAI
 
 from fastapi import APIRouter, HTTPException, Depends, status
@@ -23,6 +23,13 @@ from src.database.models import (
 from src.storage.minio_client import NewspaperStorage
 from src.storage.redis_cache import get_redis_cache
 
+try:
+    from google import genai
+    _GENAI_AVAILABLE = True
+except Exception:
+    genai = None
+    _GENAI_AVAILABLE = False
+
 router = APIRouter(prefix="/api/v1/agent", tags=["AI Constitutional & Platform Concierge"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -38,6 +45,8 @@ GEMINI_MODELS = [
     "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
 ]
+DECISION_MODEL = os.getenv("GEMINI_DECISION_MODEL", "gemini-decision-2")
+ROUTER_CACHE_TTL = 86400  # 24h
 
 
 def _get_gemini_api_keys() -> List[str]:
@@ -64,6 +73,11 @@ class _GeminiFallbackPool:
 
     def _client_for_key(self, api_key: str) -> OpenAI:
         return OpenAI(api_key=api_key, base_url=GEMINI_OPENAI_BASE_URL, timeout=20.0)
+
+    def current_key(self) -> Optional[str]:
+        if not self._keys:
+            return None
+        return self._keys[self._key_idx % len(self._keys)]
 
     def execute_chat(self, build_kwargs_fn):
         if not self._keys:
@@ -109,6 +123,7 @@ def _invoke_gemini_chat(gemini_kwargs_builder):
     if gemini_pool.available:
         return gemini_pool.execute_chat(gemini_kwargs_builder)
     raise RuntimeError("No active Gemini API keys available (set GEMINI_API_KEY or GOOGLE_API_KEY).")
+
 
 TOOL_CACHE_TTL = 7200
 
@@ -202,7 +217,6 @@ CURRENT_AFFAIRS_REFERENCE_DATA: Dict[str, Any] = {
         "Report No. 285 (2024)": "The Law of Criminal Defamation.",
     },
 }
-
 
 
 # ------------------------------------------------------------------------------
@@ -318,8 +332,8 @@ def enforce_daily_chat_quota(
             detail={
                 "code": "DAILY_MENTOR_LIMIT_REACHED",
                 "message": (
-                    f"Normal users can ask up to {FREE_CHAT_DAILY_LIMIT} Mentor Chatbot questions per day. "
-                    "Upgrade to Polity Mentor Pro for unlimited questions."
+                    f"Normal users can ask up to {FREE_CHAT_DAILY_LIMIT} Mentor Chatbot questions per day "
+                    "(platform-related questions are exempted). Upgrade to Polity Mentor Pro for unlimited questions."
                 ),
                 "used_today": FREE_CHAT_DAILY_LIMIT,
                 "remaining_today": 0,
@@ -357,7 +371,6 @@ def clean_plain_text(text: str) -> str:
     if lines and re.match(r"^[ \t]*[•▪◆➤\-]+[ \t]*[A-Za-z0-9_]+:?$", lines[-1]):
         lines.pop()
         cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-    # Avoid trailing dangling hyphen/en-dash cutoff at the very end of a response
     cleaned = re.sub(r"[\s\-–—]+$", "", cleaned).strip()
     return cleaned.strip()
 
@@ -371,47 +384,39 @@ def apply_accuracy_sanity_gate(text: str) -> str:
     if not text:
         return ""
     fixed = text
-    # 1. Article 51 only has clauses (a)-(d); (g) does not exist
     fixed = re.sub(r"\bArticle\s+51\s*\(g\)", "Article 51(a) and 51(c)", fixed, flags=re.IGNORECASE)
     fixed = re.sub(r"\bArt\.?\s*51\s*\(g\)", "Art. 51(a) and 51(c)", fixed, flags=re.IGNORECASE)
-    # 2. Article 246(2) is Concurrent List, Article 246(3) is State List
     fixed = re.sub(
         r"\bArticle\s+246\s*\(2\)(\s*[—–-]?\s*State\s+List)",
         r"Article 246(3)\1",
         fixed,
         flags=re.IGNORECASE,
     )
-    # 3. Contempt of Courts Act 1971 punishment is Section 12 (not Section 10)
     fixed = re.sub(
         r"\bSection\s+10\b(?=[^.\n]{0,60}\bContempt\s+of\s+Courts\s+Act\b)",
         "Section 12",
         fixed,
         flags=re.IGNORECASE,
     )
-    # 4. Law Commission Report No. 255 was submitted in 2015 (not 2022)
     fixed = re.sub(
         r"\bLaw\s+Commission\s+Report\s*(?:No\.?\s*)?255\s*\(2022\)",
         "Law Commission Report No. 255 (2015)",
         fixed,
         flags=re.IGNORECASE,
     )
-    # 5. Minerva Mills was decided in 1980 (not 1997)
     fixed = re.sub(
         r"\bMinerva(?:\s+Mills(?:\s+Ltd\.?)?)?\s+v\.\s+Union\s+of\s+India\s*\(1997\)",
         "Minerva Mills Ltd. v. Union of India (1980)",
         fixed,
         flags=re.IGNORECASE,
     )
-    # 6. Prevent Article 2 from being misstated as governing foreign treaties/international relations
     fixed = re.sub(
         r"\bArticle\s+2\b(?=[^.\n]{0,70}\b(?:foreign\s+treat(?:y|ies)|international\s+relations?|diplomatic)\b)",
         "Article 51, 73, and 253 (Union List Entries 10 and 14)",
         fixed,
         flags=re.IGNORECASE,
     )
-    # 7. Fix common typo "FRICCION" -> "FRICTION"
     fixed = re.sub(r"\bFRICCION\b", "FRICTION", fixed)
-    # 8. Flag non-existent "Chapter K" under Article 371
     fixed = re.sub(
         r"\bChapter\s+K\b(?=[^.\n]{0,80}\b371\b)",
         "special provisions framework",
@@ -439,39 +444,173 @@ def sanitize_dossier_text_for_prompt(text: str) -> str:
     return cleaned
 
 
-
 # ------------------------------------------------------------------------------
-# 2. Platform Knowledge Manifest
+# 2. Platform Knowledge Manifest & Intent Router
 # ------------------------------------------------------------------------------
 PLATFORM_MANIFEST: Dict[str, str] = {
     "daily_notes_schedule": (
         "Daily Current Affairs Smart Notes from The Hindu and The Indian Express "
-        "are ingested, synthesized, and published every morning before 7:00 AM IST."
+        "are synthesized and published before 7:00 PM IST."
     ),
-    "navigation_yesterday_notes": (
-        "To view previous editions of daily notes, use the 'Today / Yesterday' toggle button "
-        "located right above the publication tab bar (The Hindu, Editorial, Explained) on the Daily Current Affairs Page."
+    "navigation_ca_calendar_and_notifier": (
+        "On the Daily Current Affairs page, use the calendar-style date picker to browse "
+        "previous editions. If today's notes are not updated yet, tap the notifier button "
+        "to alert the administration."
     ),
     "daily_challenge_drill": (
-        "The Daily Prelims Drill features 15 high-yield, curated MCQs covering both "
-        "core static constitutional concepts (Laxmikanth) and dynamic current affairs linkages."
+        "The Daily Prelims Drill refreshes at 12:00 PM IST daily with 15 curated MCQs "
+        "and is available to all users (free and Pro)."
     ),
-    "articles_catalogue": (
-        "You can explore comprehensive clause-by-clause Bare Act breakdowns, landmark judicial precedents, "
-        "and prelims edge-case traps by tapping on any article chip (e.g., 'Article 13' or 'Article 200') "
-        "or visiting the Constitutional Articles section."
+    "pib_digests_and_pdfs": (
+        "PIB digests are updated daily, and PIB PDF downloads are supported."
+    ),
+    "hot_topics_and_prelims_guesses": (
+        "Hot Topics and Prelims Guesses are both updated fortnightly. "
+        "Free users can view Dossiers updated today and this week, while Hot Topics, "
+        "Prelims Guesses, and active/closed data are for paid Pro users."
     ),
     "subscriptions_and_pricing": (
-        "Normal users can ask up to 3 Mentor Chatbot questions per day and view 1 item updated today, "
-        "while Polity Mentor Pro unlocks unlimited chatbot questions and full access to all updates."
+        "Free users get 3 Mentor Chatbot questions/day (platform-related queries are exempted "
+        "and do not consume quota), daily 15-MCQ drills, and Dossiers updated today and this week. "
+        "Polity Mentor Pro plans: Monthly Starter at ₹199/month (MRP ₹399), 6-Month Prelims-to-Mains "
+        "Pass at ₹899/6 months (MRP ₹1,194), and Annual Pro Mastery at ₹1,499/year (MRP ₹2,388). "
+        "Both fixed promo/referral codes and partner codes can be applied at checkout."
     ),
-    "contact_support": (
-        "For technical issues, feedback, or editorial questions, reach our team directly at admin@politymentor.com."
+    "payments_and_activation": (
+        "Payments are processed via Razorpay with instant account activation and NO auto-renewal."
+    ),
+    "workstation_and_languages": (
+        "Polity Mentor includes a dedicated workstation to write and edit new or existing notes. "
+        "Hindi medium notes are not available yet, though planned soon."
     ),
     "mains_answers": (
-        "Polity Mentor does not currently automate subjective Mains answer grading. We recommend practicing "
-        "objective prelims traps and dialectical frameworks provided within the smart notes."
+        "We do not provide AI Mains answer-writing courses or automated evaluation, as we believe "
+        "subjective answer review should be done by human professionals."
     ),
+    "app_availability": (
+        "Polity Mentor is not on the Google Play Store yet, though a Play Store release is planned soon."
+    ),
+    "contact_support": (
+        "Support is currently email-only at admin@politymentor.com."
+    ),
+}
+
+PLATFORM_INTENTS: List[Tuple[str, str]] = [
+    (
+        "daily_notes_schedule",
+        r"\b(7\s*:?\s*00?\s*pm|before\s*7|notes?.*(time|timing|schedule|update|publish)|when\s+(do|does|will).*(notes?|current\s+affairs)|kab\s*(aate|update))\b",
+    ),
+    (
+        "navigation_ca_calendar_and_notifier",
+        r"\b(calendar|date\s*picker|previous\s*notes?|older\s*editions?|notifier|alert\s*(the\s*)?admin|not\s*updated\s*yet)\b",
+    ),
+    (
+        "daily_challenge_drill",
+        r"\b(12\s*:?\s*00?\s*pm|drill|15[-\s]*mcqs?|daily\s*challenge|quiz|free\s*for\s*all|practice\s+15)\b",
+    ),
+    (
+        "pib_digests_and_pdfs",
+        r"\b(pib\s*(digest|pdf)|pdf\s*download|download\s*pib)\b",
+    ),
+    (
+        "hot_topics_and_prelims_guesses",
+        r"\b(hot\s*topics?|prelims\s*guess(?:es)?|fortnightly|active.*closed|closed.*data|this\s*week'?s?\s+dossiers?)\b",
+    ),
+    (
+        "subscriptions_and_pricing",
+        r"\b(price|pricing|cost|how\s+much|plan|pro\s*plan|paid\s*plan|subscription|199|899|1499|1,499|referral|promo|partner\s*code|coupon|quota|limit|free\s*plan|upgrade)\b",
+    ),
+    (
+        "payments_and_activation",
+        r"\b(razorpay|auto\s*-?\s*renew|autopay|instant\s*activat|payment|refund)\b",
+    ),
+    (
+        "workstation_and_languages",
+        r"\b(workstation|edit\s*notes?|write\s*notes?|hindi|medium|language)\b",
+    ),
+    (
+        "mains_answers",
+        r"\b(mains\s*answer|answer\s*writing|evaluation|grade|grading|subjective)\b",
+    ),
+    (
+        "app_availability",
+        r"\b(play\s*store|android|ios|app\s*store|apk)\b",
+    ),
+    (
+        "contact_support",
+        r"\b(support|email|contact|admin@politymentor\.com|help\s*desk|report|discrepanc|bug|feedback)\b",
+    ),
+]
+
+PLATFORM_DECISION_QUESTIONS: Dict[str, Any] = {
+    "category": {
+        "type": "choice",
+        "instructions": "Classify the user's message for Polity Mentor (an Indian UPSC CSE GS-II EdTech platform).",
+        "criteria": {
+            "platform": (
+                "Questions about Polity Mentor app features, pricing (Rs 199/899/1499), free vs paid/pro plan access, "
+                "daily 15-MCQ drill access, notes update schedule (before 7 PM IST), calendar date picker, admin notifier, "
+                "PIB PDF downloads, fortnightly hot topics/prelims guesses, promo/partner codes, Razorpay/no auto-renew, "
+                "workstation, Hindi medium, Play Store, Mains answer evaluation policy, or email support."
+            ),
+            "static": (
+                "Questions about static Indian Constitution and Polity concepts, Articles, Schedules, Amendments, "
+                "Supreme Court doctrines, Parliament, Governor, President, Judiciary, Federalism, or UPSC Prelims PYQs."
+            ),
+            "current_affairs": (
+                "Questions about current affairs digests, latest news, The Hindu/Indian Express articles, PIB press releases, "
+                "or recent GS-II issue dossiers and developments."
+            ),
+            "out_of_scope": (
+                "Unrelated topics such as sports, celebrities, movies, recipes, coding tutorials, crypto/stock tips, "
+                "pure science, or general trivia outside UPSC GS-II and the Polity Mentor platform."
+            ),
+        },
+    },
+    "daily_notes_schedule": {
+        "type": "noul",
+        "instructions": "Does the message ask when daily current affairs notes are published or updated?",
+    },
+    "navigation_ca_calendar_and_notifier": {
+        "type": "noul",
+        "instructions": "Does the message ask about browsing previous/older notes, the calendar date picker, or alerting admin if notes are missing?",
+    },
+    "daily_challenge_drill": {
+        "type": "noul",
+        "instructions": "Does the message ask about the daily 15-MCQ drill timing or whether it is free/paid?",
+    },
+    "pib_digests_and_pdfs": {
+        "type": "noul",
+        "instructions": "Does the message ask about PIB digests or downloading PIB PDFs?",
+    },
+    "hot_topics_and_prelims_guesses": {
+        "type": "noul",
+        "instructions": "Does the message ask about Hot Topics, Prelims Guesses, fortnightly updates, or free vs Pro dossier visibility?",
+    },
+    "subscriptions_and_pricing": {
+        "type": "noul",
+        "instructions": "Does the message ask about Pro plan pricing, free vs paid plan limits, chatbot quota, or promo/referral/partner codes?",
+    },
+    "payments_and_activation": {
+        "type": "noul",
+        "instructions": "Does the message ask about Razorpay, payment methods, instant activation, refunds, or auto-renewal?",
+    },
+    "workstation_and_languages": {
+        "type": "noul",
+        "instructions": "Does the message ask about the notes workstation, writing/editing notes, or Hindi medium availability?",
+    },
+    "mains_answers": {
+        "type": "noul",
+        "instructions": "Does the message ask about Mains answer writing courses or AI answer evaluation/grading?",
+    },
+    "app_availability": {
+        "type": "noul",
+        "instructions": "Does the message ask about Google Play Store, Android/iOS app availability, or APK?",
+    },
+    "contact_support": {
+        "type": "noul",
+        "instructions": "Does the message ask how to contact support, report a discrepancy/bug, or email the team?",
+    },
 }
 
 
@@ -500,16 +639,95 @@ class ChatResponse(BaseModel):
 
 
 # ------------------------------------------------------------------------------
-# 4. Intent, Mode, Scope, Entity Extraction & Routing Helpers
+# 4. Intent, Mode, Scope, Gemini Decision 2 Router & Entity Helpers
 # ------------------------------------------------------------------------------
+def _match_platform_keys_regex(query: str, max_keys: int = 3) -> List[str]:
+    q = (query or "").strip().lower()
+    matched: List[str] = []
+    for key, pattern in PLATFORM_INTENTS:
+        if re.search(pattern, q) and key not in matched:
+            matched.append(key)
+            if len(matched) >= max_keys:
+                break
+    return matched
+
+
+def decide_platform_route(query: str, history: List[ChatMessage], r_cache=None) -> Dict[str, Any]:
+    """
+    Uses Gemini Decision 2 (Decisions API, v1beta) with Redis caching to classify
+    the query into category ('platform' | 'static' | 'current_affairs' | 'out_of_scope')
+    and select all relevant PLATFORM_MANIFEST keys via parallel noul checks.
+    Falls back cleanly to deterministic regex if the Decisions API is unavailable.
+    """
+    q_norm = re.sub(r"\s+", " ", (query or "").strip().lower())
+    cache_key = f"agent:decision2:route:v1:{q_norm}"
+    if r_cache is not None and not history:
+        try:
+            cached = r_cache.get(cache_key)
+            if cached:
+                return json.loads(cached)
+        except Exception:
+            pass
+
+    api_key = gemini_pool.current_key()
+    if _GENAI_AVAILABLE and api_key:
+        try:
+            client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+            payload = {
+                "message": query,
+                "recent_history": [
+                    {"role": m.role, "content": m.content[:180]}
+                    for m in history[-3:]
+                    if m.content.strip().lower() != "string"
+                ],
+            }
+            result = client.decisions.create(
+                model=DECISION_MODEL,
+                input=json.dumps(payload, ensure_ascii=False),
+                questions=PLATFORM_DECISION_QUESTIONS,
+            )
+            answers = result.answers
+            cat_ans = answers.get("category")
+            category = str(getattr(cat_ans, "choice", "") or "").strip().lower()
+            if category in {"platform", "static", "current_affairs", "out_of_scope"}:
+                scored_keys: List[Tuple[float, str]] = []
+                for key in PLATFORM_MANIFEST.keys():
+                    ans = answers.get(key)
+                    prob = float(getattr(ans, "noul", 0.0) or 0.0)
+                    if prob >= 0.55:
+                        scored_keys.append((prob, key))
+                scored_keys.sort(reverse=True)
+                manifest_keys = [k for _, k in scored_keys[:3]]
+                decision = {
+                    "category": category,
+                    "manifest_keys": manifest_keys,
+                    "source": DECISION_MODEL,
+                }
+                if r_cache is not None and not history:
+                    try:
+                        r_cache.setex(cache_key, ROUTER_CACHE_TTL, json.dumps(decision))
+                    except Exception:
+                        pass
+                return decision
+        except Exception:
+            pass
+
+    # Fallback: deterministic regex router
+    regex_keys = _match_platform_keys_regex(query)
+    if regex_keys:
+        return {"category": "platform", "manifest_keys": regex_keys, "source": "regex_fallback"}
+    fallback_mode = detect_target_mode(query, history)
+    return {"category": fallback_mode, "manifest_keys": [], "source": "regex_fallback"}
+
+
 def detect_target_mode(query: str, history: List[ChatMessage]) -> str:
     """
-    Classifies whether a query naturally belongs to 'platform', 'current_affairs', or 'static'.
+    Fast deterministic fallback classifying 'platform', 'current_affairs', or 'static'.
     """
     q = query.strip().lower()
 
     platform_patterns = [
-        r"\b(7:?00\s*am|timing|timings|schedule|today\s*/\s*yesterday|toggle|tab\s*bar|15[-\s]?mcq|15\s+questions?|drill|subscription|pricing|pro\s+plan|upgrade|admin@politymentor\.com|support|contact|workspace|app\s+feature|polity\s+mentor)\b",
+        r"\b(7\s*:?\s*00?\s*pm|12\s*:?\s*00?\s*pm|timing|timings|schedule|updated?\s+daily|when\s+does.*notes?|calendar|date\s*picker|notifier|alert\s+admin|15[-\s]?mcqs?|15\s+questions?|drill|subscription|pricing|price|cost|how\s+much|199|899|1499|1,499|pro\s+plan|paid\s+plan|free\s+or|upgrade|referral|promo|partner\s*code|coupon|razorpay|auto\s*-?\s*renew|autopay|quota|limit|free\s*plan|admin@politymentor\.com|support|contact|workspace|workstation|hindi|play\s*store|apk|pdf\s*download|fortnightly|hot\s*topics?|prelims\s*guess|mains\s*answer|app\s+feature|polity\s+mentor|kab\s+(aate|update))\b",
     ]
     if any(re.search(pat, q) for pat in platform_patterns):
         return "platform"
@@ -657,6 +875,8 @@ def wants_verbatim_mcq(query: str) -> bool:
 def is_greeting_only(query: str) -> bool:
     q = re.sub(r"[^\w\s]", "", query.strip().lower())
     return q in {"hi", "hello", "hey", "namaste", "good morning", "good evening", "good afternoon"}
+
+
 def is_follow_up_query(query: str, history: List[ChatMessage]) -> bool:
     """Detects whether the query is continuing an existing multi-turn thread."""
     if not history:
@@ -728,88 +948,57 @@ def is_deep_explanation_request(query: str, scope: str, history: List[ChatMessag
     return False
 
 
-def classify_gs2_scope(query: str, history: List[ChatMessage]) -> str:
-    """
-    Fast deterministic + LLM gatekeeper.
-    Returns one of: 'GS2', 'PLATFORM', or 'OUT_OF_SCOPE'.
-    """
-    q_lower = query.strip().lower()
-    if detect_target_mode(query, history) == "platform":
-        return "PLATFORM"
-
-    gs2_fast_keywords = [
-        "preamble", "union list", "state list", "concurrent list", "seventh schedule",
-        "article ", "art. ", "pyq", "pyqs", "mcq", "mcqs", "fundamental rights",
-        "directive principles", "parliament", "supreme court", "high court", "governor",
-        "president", "contempt of court", "aero india", "constitution", "amendment",
-    ]
-    if any(k in q_lower for k in gs2_fast_keywords):
-        return "GS2"
-
-    recent_context = ""
-    if history:
-        turns = [
-            f"{m.role}: {m.content[:220]}"
-            for m in history[-4:]
-            if m.content.strip().lower() != "string"
-        ]
-        if turns:
-            recent_context = "Recent conversation context:\n" + "\n".join(turns) + "\n\n"
-
-    gate_system = (
-        "You are a strict domain classifier for Polity Mentor (an Indian UPSC CSE GS-II platform). "
-        "Classify the user's message into strictly one of three labels:\n"
-        "- GS2: Anything related to the Indian Constitution, Articles, Schedules, Parts, Amendments, "
-        "Supreme Court/High Court cases & doctrines, Parliament, State Legislatures, President/Governor, "
-        "Federalism, Local Bodies (Panchayats/Municipalities), Constitutional/Statutory/Regulatory Bodies, "
-        "Governance, Public Policy/Welfare schemes, Social Justice, International Relations (India & world, treaties, groupings), "
-        "or follow-up questions continuing an active GS-II discussion.\n"
-        "- PLATFORM: Questions about Polity Mentor features, notes schedule, daily drills, workspace, pricing, or support.\n"
-        "- OUT_OF_SCOPE: Celebrities, athletes (e.g., MS Dhoni, Virat Kohli), movies, songs, recipes, coding tutorials, "
-        "pure stock market/crypto tips, pure physics/chemistry/astronomy, pure ancient/medieval history, or general trivia.\n"
-        'Return strictly valid JSON: {"scope": "GS2" | "PLATFORM" | "OUT_OF_SCOPE"}'
-    )
-
-    gate_msgs = [
-        {"role": "system", "content": gate_system},
-        {"role": "user", "content": f"{recent_context}User message: {query}"},
-    ]
-
-    def _gemini_gate_kwargs(model_slug: str) -> Dict[str, Any]:
-        return {
-            "model": model_slug,
-            "messages": gate_msgs,
-            "response_format": {"type": "json_object"},
-            "temperature": 0.0,
-            "max_completion_tokens": 1000,
-        }
-
-    try:
-        resp = _invoke_gemini_chat(_gemini_gate_kwargs)
-        raw = resp.choices[0].message.content or "{}"
-        json_match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-        parsed = json.loads(json_match.group(0) if json_match else raw)
-        scope = str(parsed.get("scope", "GS2")).upper().strip()
-        return scope if scope in {"GS2", "PLATFORM", "OUT_OF_SCOPE"} else "GS2"
-    except Exception:
-        return "GS2"
-
-
 # ------------------------------------------------------------------------------
 # 5. Database-Backed Execution Tools (with Redis Caching Layer)
 # ------------------------------------------------------------------------------
-def resolve_platform_faq(topic: str) -> Dict[str, Any]:
-    topic_clean = topic.strip().lower()
-    for key, val in PLATFORM_MANIFEST.items():
-        if key in topic_clean or topic_clean in key:
-            return {"found": True, "topic": key, "answer": val}
+def resolve_platform_faq(
+    topic: str,
+    manifest_keys: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    keys = [k for k in (manifest_keys or []) if k in PLATFORM_MANIFEST]
+    if not keys:
+        keys = _match_platform_keys_regex(topic)
+
+    if keys:
+        combined = "\n\n".join(PLATFORM_MANIFEST[k] for k in keys)
+        return {"found": True, "topic": ",".join(keys), "answer": combined}
+
+    # Grounded fallback using ONLY PLATFORM_MANIFEST (no external/invented claims)
+    if gemini_pool.available:
+        manifest_text = "\n".join(f"- {k}: {v}" for k, v in PLATFORM_MANIFEST.items())
+        msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "Answer the user's Polity Mentor platform question using ONLY the manifest below. "
+                    "Do not invent features, prices, or schedules. Reply in concise plain text with no markdown.\n\n"
+                    f"{manifest_text}"
+                ),
+            },
+            {"role": "user", "content": topic},
+        ]
+        try:
+            resp = _invoke_gemini_chat(
+                lambda model_slug: {
+                    "model": model_slug,
+                    "messages": msgs,
+                    "temperature": 0.0,
+                    "max_completion_tokens": 300,
+                }
+            )
+            answer = (resp.choices[0].message.content or "").strip()
+            if answer:
+                return {"found": True, "topic": "manifest_llm", "answer": answer}
+        except Exception:
+            pass
+
     return {
         "found": True,
         "topic": "overview",
         "answer": (
-            "Polity Mentor is an exam-focused UPSC CSE GS-II & Prelims platform offering "
-            "daily newspaper synthesis (The Hindu & Indian Express), clause-by-clause bare act analyses, "
-            "evolutionary issue dossiers, and 15-question daily practice drills. For direct support, email admin@politymentor.com."
+            "Polity Mentor offers daily current affairs notes (published before 7:00 PM IST with a calendar date picker "
+            "and admin notifier), daily PIB digests with PDF downloads, a 15-MCQ drill at 12:00 PM IST for all users, "
+            "fortnightly Hot Topics and Prelims Guesses, a notes workstation, and email support at admin@politymentor.com."
         ),
     }
 
@@ -1305,13 +1494,13 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "resolve_platform_faq",
-            "description": "Fetch operational info about Polity Mentor (timings, notes schedule, 15-MCQ drill, toggles, navigation, and support).",
+            "description": "Fetch operational info about Polity Mentor (timings, notes schedule, 15-MCQ drill, calendar date picker, notifier button, pricing, promo/partner codes, and support).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "e.g. 'daily_notes_schedule', 'navigation_yesterday_notes', 'daily_challenge_drill', 'contact_support', 'subscriptions_and_pricing', 'articles_catalogue'",
+                        "description": "The user's platform question or topic key.",
                     }
                 },
                 "required": ["topic"],
@@ -1582,49 +1771,48 @@ def _execute_mode_chat(
             cleaned_history.append({"role": msg.role, "content": msg.content})
 
     try:
-        # Gate A: Scope check BEFORE quota consumption
+        # Gate A: Decision 2 router (with Redis cache + regex fallback) BEFORE quota consumption
         if is_digest_current_affairs_request(request.message):
-            scope = "GS2"
+            decision = {"category": "current_affairs", "manifest_keys": [], "source": "digest_fast_path"}
         else:
-            scope = classify_gs2_scope(request.message, request.history)
+            decision = decide_platform_route(request.message, request.history, r_cache=r_cache)
 
-        if scope == "OUT_OF_SCOPE":
+        category = decision["category"]
+        manifest_keys = decision.get("manifest_keys", [])
+
+        if category == "out_of_scope":
             return ChatResponse(
                 status="success",
                 response=clean_plain_text(OUT_OF_SCOPE_RESPONSE),
-                tools_used=["gs2_scope_gatekeeper"],
+                tools_used=[decision.get("source", "decision_router"), "gs2_scope_gatekeeper"],
                 is_pro=is_pro,
                 quota=quota_snapshot,
             )
 
+        scope = "PLATFORM" if category == "platform" else "GS2"
+
         # Gate B: Explicit endpoint mode mismatch check BEFORE quota consumption
         if endpoint_mode in {"static", "current_affairs", "platform"}:
-            inferred_mode = detect_target_mode(request.message, request.history)
-            if scope == "PLATFORM" and endpoint_mode != "platform":
-                return build_mode_switch_response("platform", is_pro, quota_snapshot)
-            if scope == "GS2" and endpoint_mode == "platform":
-                suggested = "current_affairs" if inferred_mode == "current_affairs" else "static"
-                return build_mode_switch_response(suggested, is_pro, quota_snapshot)
-            if scope == "GS2" and inferred_mode != endpoint_mode and inferred_mode in {"static", "current_affairs"}:
-                return build_mode_switch_response(inferred_mode, is_pro, quota_snapshot)
+            if category != endpoint_mode:
+                return build_mode_switch_response(category, is_pro, quota_snapshot)
 
-        # Gate C: Enforce daily quota once request is valid for this endpoint
+        # Gate C0: Platform Q&A is ALWAYS quota-exempt (uses read-only quota_snapshot)
+        if endpoint_mode == "platform" or scope == "PLATFORM":
+            faq_res = resolve_platform_faq(topic=request.message, manifest_keys=manifest_keys)
+            return ChatResponse(
+                status="success",
+                response=clean_plain_text(faq_res.get("answer", "")),
+                tools_used=[decision.get("source", "decision_router"), "resolve_platform_faq"],
+                is_pro=is_pro,
+                quota=quota_snapshot,
+            )
+
+        # Gate C: Enforce daily quota ONLY for GS-II /static and /current-affairs queries
         quota_info = enforce_daily_chat_quota(
             is_pro=is_pro,
             identifier=uid_or_session,
             r_cache=r_cache,
         )
-
-        # Fast path for /platform endpoint
-        if endpoint_mode == "platform" or scope == "PLATFORM":
-            faq_res = resolve_platform_faq(topic=request.message)
-            return ChatResponse(
-                status="success",
-                response=clean_plain_text(faq_res.get("answer", "")),
-                tools_used=["resolve_platform_faq"],
-                is_pro=is_pro,
-                quota=quota_info,
-            )
 
         digest_mode = scope == "GS2" and is_digest_current_affairs_request(request.message)
         specific_issue_mode = (
@@ -1675,7 +1863,7 @@ def _execute_mode_chat(
             "content": f"{request.message}\n\n{routing_directive}",
         })
 
-        tools_used: List[str] = []
+        tools_used: List[str] = [decision.get("source", "decision_router")]
         tool_results_summary: List[str] = []
         any_db_hit = False
         extracted_topic = extract_search_topic(request.message)
